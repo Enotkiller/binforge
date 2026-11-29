@@ -4,3 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.11.1"
+log = { version = "0.4.35", features = ["release_max_level_off"] }
+memmap2 = "0.9.12"
+rayon = "1.12.0"
+sha2 = "0.11.2"
+walkdir = "2.5.1"
+zstd = "0.14.5"
+
+[dev-dependencies]
+env_logger = "0.11.12"
