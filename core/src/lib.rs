@@ -1,7 +1,11 @@
 #[allow(unused_imports)]
 use log::{debug, error, info, trace, warn};
 
+pub mod archive;
+pub mod error;
 pub mod format;
+pub mod pipeline;
+pub mod value;
 
 pub mod prelude {
     pub use crate::format::*;
