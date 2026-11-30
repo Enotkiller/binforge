@@ -1,5 +1,4 @@
-#[allow(unused_imports)]
-use log::{debug, error, info, trace, warn};
+#![allow(unused_imports)]
 
 pub mod archive;
 pub mod codec;
@@ -9,7 +8,11 @@ pub mod types;
 pub mod value;
 
 pub mod prelude {
+    pub use crate::error::*;
     pub use crate::types::*;
+    pub use crate::value::*;
+
+    pub use log::{debug, error, info, trace, warn};
 }
 
 pub fn add(left: u64, right: u64) -> u64 {

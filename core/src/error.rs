@@ -29,4 +29,4 @@ pub enum BinForgeError {
     Compression(String),
 }
 
-pub type Result<T> = std::result::Result<T, BinForgeError>;
+pub type BFResult<T> = std::result::Result<T, BinForgeError>;

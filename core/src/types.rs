@@ -97,3 +97,43 @@ impl EntryOptions {
         self
     }
 }
+
+use std::fmt;
+
+struct Hex<'a>(&'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{:02x}", byte)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for OptionsMask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "<OptionsMask: raw_size {}, stored_size {}, capacity {}, nonce {}, sha256 {}>",
+            self.raw_size.unwrap_or(0),
+            self.stored_size.unwrap_or(0),
+            self.capacity.unwrap_or(0),
+            Hex(&self.nonce.unwrap_or([0u8; 12])),
+            Hex(&self.sha256.unwrap_or([0u8; 32])),
+        )
+    }
+}
+
+impl fmt::Display for EntryOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "<EntryOptions: compress {}, encrypt {}, hash {}, capacity {}>",
+            self.compress,
+            self.encrypt,
+            self.hash,
+            self.capacity.unwrap_or(0)
+        )
+    }
+}

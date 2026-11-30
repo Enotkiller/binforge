@@ -1,10 +1,7 @@
-// #![allow(unused)]
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
-use crate::error::{BinForgeError, Result as BFResult};
-use crate::types::*;
-use crate::value::*;
+use crate::prelude::*;
 
 impl HeadFlags {
     pub fn get_size(&self) -> u64 {
@@ -147,12 +144,161 @@ impl OptionsMask {
         }
         mask
     }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> BFResult<()> {
+        w.write_all(&[self.to_byte()])?;
+
+        if let Some(raw) = self.raw_size {
+            w.write_all(&raw.to_le_bytes())?;
+        }
+        if let Some(stored) = self.stored_size {
+            w.write_all(&stored.to_le_bytes())?;
+        }
+        if let Some(cap) = self.capacity {
+            w.write_all(&cap.to_le_bytes())?;
+        }
+        if let Some(nonce) = &self.nonce {
+            w.write_all(nonce)?;
+        }
+        if let Some(sha) = &self.sha256 {
+            w.write_all(sha)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(r: &mut R) -> BFResult<Self> {
+        let mut mask_buf = [0u8; 1];
+        r.read_exact(&mut mask_buf)?;
+        let mask = mask_buf[0];
+
+        let mut buf8 = [0u8; 8];
+
+        let raw_size = if (mask & options_mask::RAW_SIZE) != 0 {
+            r.read_exact(&mut buf8)?;
+            Some(u64::from_le_bytes(buf8))
+        } else {
+            None
+        };
+
+        let stored_size = if (mask & options_mask::STORED_SIZE) != 0 {
+            r.read_exact(&mut buf8)?;
+            Some(u64::from_le_bytes(buf8))
+        } else {
+            None
+        };
+
+        let capacity = if (mask & options_mask::CAPACITY) != 0 {
+            r.read_exact(&mut buf8)?;
+            Some(u64::from_le_bytes(buf8))
+        } else {
+            None
+        };
+
+        let nonce = if (mask & options_mask::NONCE) != 0 {
+            let mut n = [0u8; 12];
+            r.read_exact(&mut n)?;
+            Some(n)
+        } else {
+            None
+        };
+
+        let sha256 = if (mask & options_mask::SHA256) != 0 {
+            let mut s = [0u8; 32];
+            r.read_exact(&mut s)?;
+            Some(s)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            raw_size,
+            stored_size,
+            capacity,
+            nonce,
+            sha256,
+        })
+    }
+}
+
+impl Record {
+    pub fn write_to<W: Write>(&self, w: &mut W) -> BFResult<()> {
+        write_str_u16(w, &self.key)?;
+        w.write_all(&[self.val_type as u8])?;
+        w.write_all(&self.offset.to_le_bytes())?;
+        self.mask.write_to(w)?;
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(r: &mut R) -> BFResult<Self> {
+        let key = read_str_u16(r)?;
+
+        let mut type_buf = [0u8; 1];
+        r.read_exact(&mut type_buf)?;
+        let val_type = ValueType::try_from(type_buf[0])?;
+
+        let mut offset_buf = [0u8; 8];
+        r.read_exact(&mut offset_buf)?;
+        let offset = u64::from_le_bytes(offset_buf);
+
+        let mask = OptionsMask::read_from(r)?;
+
+        Ok(Self {
+            key,
+            val_type,
+            offset,
+            mask,
+        })
+    }
+}
+
+impl Table {
+    pub fn write_to<W: Write>(&self, w: &mut W, has_global_hash: bool) -> BFResult<()> {
+        if has_global_hash {
+            let hash = self.global_hash.as_ref().ok_or_else(|| {
+                BinForgeError::InvalidData(
+                    "Flag has_global_hash is set, but hash is missing".into(),
+                )
+            })?;
+            w.write_all(hash)?;
+        }
+
+        write_len(w, self.records.len(), None)?;
+        for record in self.records.values() {
+            record.write_to(w)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(r: &mut R, has_global_hash: bool) -> BFResult<Self> {
+        let global_hash = if has_global_hash {
+            let mut hash = [0u8; 32];
+            r.read_exact(&mut hash)?;
+            Some(hash)
+        } else {
+            None
+        };
+
+        let len = read_len(r)?;
+        let mut records = HashMap::with_capacity(len);
+        for _ in 0..len {
+            let record = Record::read_from(r)?;
+            records.insert(record.key.clone(), record);
+        }
+
+        Ok(Self {
+            global_hash,
+            records,
+        })
+    }
 }
 
 impl TryFrom<u8> for ValueType {
     type Error = BinForgeError;
 
     fn try_from(v: u8) -> BFResult<Self> {
+        #[cfg(debug_assertions)]
+        debug!("Value Type try from {v}");
         match v {
             0 => Ok(Self::Null),
             1 => Ok(Self::Bool),
@@ -182,6 +328,8 @@ impl TryFrom<u8> for ValueType {
 
 impl Value {
     pub fn val_type(&self) -> ValueType {
+        #[cfg(debug_assertions)]
+        debug!("Value type {self}");
         match self {
             Value::Null => ValueType::Null,
             Value::Bool(_) => ValueType::Bool,
@@ -206,6 +354,8 @@ impl Value {
     }
 
     pub fn write_to<W: Write>(&self, w: &mut W, capacity: Option<u128>) -> BFResult<()> {
+        #[cfg(debug_assertions)]
+        debug!("Write {self}, capacity: {}", capacity.unwrap_or(0));
         match self {
             Value::Null => {}
             Value::Bool(v) => w.write_all(&[u8::from(*v)])?,
@@ -259,6 +409,8 @@ impl Value {
         Ok(())
     }
     pub fn read_from<R: Read>(r: &mut R, val_type: ValueType) -> BFResult<Self> {
+        #[cfg(debug_assertions)]
+        debug!("Read {val_type}");
         match val_type {
             ValueType::Null => Ok(Self::Null),
             ValueType::Bool => {
@@ -384,6 +536,8 @@ impl Value {
 }
 
 fn write_str_u16<W: Write>(w: &mut W, s: &str) -> BFResult<()> {
+    #[cfg(debug_assertions)]
+    debug!("Write String u16 {s}");
     let bytes = s.as_bytes();
     let len = u16::try_from(bytes.len())
         .map_err(|_| BinForgeError::InvalidData("String too long".to_string()))?;
@@ -403,33 +557,15 @@ fn read_str_u16<R: Read>(r: &mut R) -> BFResult<String> {
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
 
-    String::from_utf8(buf).map_err(BinForgeError::Utf8)
+    let res = String::from_utf8(buf).map_err(BinForgeError::Utf8)?;
+    #[cfg(debug_assertions)]
+    debug!("Read String u16 {res}");
+    Ok(res)
 }
 
-// fn write_str_u32<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
-//     let bytes = s.as_bytes();
-//     let len = u32::try_from(bytes.len())
-//         .map_err(|_| Error::new(ErrorKind::InvalidData, "String too long"))?;
-
-//     w.write_all(&len.to_le_bytes())?;
-//     w.write_all(bytes)?;
-
-//     Ok(())
-// }
-
-// fn read_str_u32<R: Read>(r: &mut R) -> io::Result<String> {
-//     let mut len_buf = [0u8; 4];
-//     r.read_exact(&mut len_buf)?;
-
-//     let len = u32::from_le_bytes(len_buf) as usize;
-
-//     let mut buf = vec![0u8; len];
-//     r.read_exact(&mut buf)?;
-
-//     String::from_utf8(buf).map_err(|e| Error::new(ErrorKind::InvalidData, e))
-// }
-
 fn write_len<W: Write>(w: &mut W, len: usize, capacity: Option<u128>) -> BFResult<()> {
+    #[cfg(debug_assertions)]
+    debug!("Write len {len}");
     let target = (len as u128).max(capacity.unwrap_or(0));
 
     if target <= u8::MAX as u128 {
@@ -456,7 +592,7 @@ fn read_len<R: Read>(r: &mut R) -> BFResult<usize> {
     let mut bits_buf = [0u8; 1];
     r.read_exact(&mut bits_buf)?;
 
-    match bits_buf[0] {
+    let res = match bits_buf[0] {
         8 => {
             let mut b = [0u8; 1];
             r.read_exact(&mut b)?;
@@ -487,10 +623,15 @@ fn read_len<R: Read>(r: &mut R) -> BFResult<usize> {
         bits => Err(BinForgeError::InvalidData(format!(
             "Invalid length bit-width: {bits}"
         ))),
-    }
+    }?;
+    #[cfg(debug_assertions)]
+    debug!("Read len {res}");
+    Ok(res)
 }
 
 fn write_str<W: Write>(w: &mut W, s: &str, capacity: Option<u128>) -> BFResult<()> {
+    #[cfg(debug_assertions)]
+    debug!("Write str {s}");
     let bytes = s.as_bytes();
     write_len(w, bytes.len(), capacity)?;
     w.write_all(bytes)?;
@@ -501,5 +642,8 @@ fn read_str<R: Read>(r: &mut R) -> BFResult<String> {
     let len = read_len(r)?;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
-    String::from_utf8(buf).map_err(BinForgeError::Utf8)
+    let res = String::from_utf8(buf).map_err(BinForgeError::Utf8)?;
+    #[cfg(debug_assertions)]
+    debug!("Read str {res}");
+    Ok(res)
 }

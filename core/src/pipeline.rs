@@ -1,0 +1,81 @@
+#![allow(unused)]
+use aes_gcm::{
+    Aes256Gcm,
+    aead::{self, Aead, Generate, KeyInit, Nonce},
+};
+use sha2::{Digest, Sha256};
+
+use crate::prelude::*;
+
+pub fn pack_entry(
+    raw: &[u8],
+    opts: &EntryOptions,
+    cipher_key: Option<&[u8; 32]>,
+) -> BFResult<(Vec<u8>, OptionsMask)> {
+    let mut mask = OptionsMask::default();
+    let mut data = raw.to_vec();
+
+    if opts.hash {
+        mask.sha256 = Some(Sha256::digest(&data).into());
+    }
+
+    if opts.compress {
+        let compressed = zstd::encode_all(data.as_slice(), 3)
+            .map_err(|e| BinForgeError::Compression(e.to_string()))?;
+
+        if compressed.len() < data.len() {
+            mask.raw_size = Some(data.len() as u64);
+            data = compressed;
+        }
+    }
+
+    if opts.encrypt {
+        let key = cipher_key.ok_or(BinForgeError::MissingKey)?;
+        let cipher = Aes256Gcm::new(key.into());
+
+        let nonce = Nonce::<Aes256Gcm>::generate();
+        data = cipher
+            .encrypt(&nonce, data.as_ref())
+            .map_err(|_| BinForgeError::Crypto)?;
+
+        mask.nonce = Some(nonce.into());
+    }
+
+    let stored_len = data.len() as u64;
+    mask.stored_size = Some(stored_len);
+
+    mask.capacity = opts.capacity;
+
+    debug!("Pack Entry: in {opts}, out {mask}");
+
+    Ok((data, mask))
+}
+
+pub fn unpack_entry(
+    stored: &[u8],
+    mask: OptionsMask,
+    cipher_key: Option<&[u8; 32]>,
+) -> BFResult<Vec<u8>> {
+    let mut data = stored.to_vec();
+
+    if let Some(nonce_bytes) = &mask.nonce {
+        let key = cipher_key.ok_or(BinForgeError::MissingKey)?;
+        let cipher = Aes256Gcm::new(key.into());
+        let nonce = Nonce::<Aes256Gcm>::from(*nonce_bytes);
+        data = cipher
+            .decrypt(&nonce, data.as_ref())
+            .map_err(|_| BinForgeError::Crypto)?;
+    }
+
+    if let Some(raw_size) = mask.raw_size {
+        data = zstd::bulk::decompress(&data, raw_size as usize)
+            .map_err(|e| BinForgeError::Compression(e.to_string()))?;
+    }
+
+    Ok(data)
+}
+
+pub fn verify_hash(raw: &[u8], expected: &[u8; 32]) -> bool {
+    let now: [u8; 32] = Sha256::digest(raw).into();
+    &now == expected
+}
