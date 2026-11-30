@@ -46,3 +46,28 @@ pub enum Value {
     DynamicArray(Vec<Value>),
     Map(HashMap<String, Value>),
 }
+
+use std::fmt;
+
+impl fmt::Display for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => write!(f, "null"),
+            Value::Bool(v) => write!(f, "{v}"),
+            Value::Str(s) => write!(f, "\"{s}\""),
+            Value::Bytes(b) => write!(f, "<Bytes: {} bytes>", b.len()),
+            Value::Array(t, items) => write!(f, "<Array<{t}>: {} items>", items.len()),
+            Value::DynamicArray(items) => write!(f, "<DynamicArray: {} items>", items.len()),
+            Value::Map(m) => {
+                write!(f, "<Map: {} pair>", m.len())
+            }
+            other => write!(f, "{other:?}"),
+        }
+    }
+}

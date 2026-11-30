@@ -2,13 +2,14 @@
 use log::{debug, error, info, trace, warn};
 
 pub mod archive;
+pub mod codec;
 pub mod error;
-pub mod format;
 pub mod pipeline;
+pub mod types;
 pub mod value;
 
 pub mod prelude {
-    pub use crate::format::*;
+    pub use crate::types::*;
 }
 
 pub fn add(left: u64, right: u64) -> u64 {
