@@ -1,19 +1,24 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+#[cfg(debug_assertions)]
+use log::debug;
 use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::error::{BFResult, BinForgeError};
 use crate::pipeline::{pack_entry, unpack_entry, verify_hash};
 use crate::types::{
-    Entry, EntryOptions, Head, HeadFlags, OptionsMask, Record, StructSchema, Table,
+    BinForgeStruct, Entry, EntryOptions, Head, HeadFlags, OptionsMask, Record, RegisterStructExt,
+    StructSchema, Table,
 };
 use crate::value::{PackedField, Value, ValueType};
 
 type PreparedEntry = (String, ValueType, Vec<u8>, OptionsMask, EntryOptions);
+pub type RawEntry<'a> = (&'a str, ValueType, Cow<'a, [u8]>);
 
 pub struct BinForge<S: Read + Seek> {
     stream: S,
@@ -30,6 +35,13 @@ impl BinForge<File> {
         flags: HeadFlags,
         cipher_key: Option<[u8; 32]>,
     ) -> BFResult<Self> {
+        #[cfg(debug_assertions)]
+        debug!(
+            "Creating BinForge file at {:?} (struct_mode={})",
+            path.as_ref(),
+            flags.struct_mode
+        );
+
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -41,6 +53,9 @@ impl BinForge<File> {
     }
 
     pub fn open_file<P: AsRef<Path>>(path: P, cipher_key: Option<[u8; 32]>) -> BFResult<Self> {
+        #[cfg(debug_assertions)]
+        debug!("Opening BinForge file RW at {:?}", path.as_ref());
+
         let file = OpenOptions::new().read(true).write(true).open(path)?;
 
         Self::open_rw(file, cipher_key)
@@ -48,24 +63,124 @@ impl BinForge<File> {
 
     pub fn truncate_to_table(&mut self) -> BFResult<()> {
         self.flush()?;
-        self.stream
-            .set_len(self.head.table_offset + self.head.table_size)?;
+        let final_len = self.head.table_offset + self.head.table_size;
+        #[cfg(debug_assertions)]
+        debug!("Truncating archive file to {final_len} bytes");
+        self.stream.set_len(final_len)?;
         Ok(())
     }
 }
 
 impl BinForge<Cursor<Mmap>> {
-    /// Открывает существующий архив через memory-mapped файл (zero-copy read-only режим).
+    /// Opens an existing archive via a read-only memory-mapped file (zero-copy).
     pub fn open_mmap<P: AsRef<Path>>(path: P, cipher_key: Option<[u8; 32]>) -> BFResult<Self> {
+        #[cfg(debug_assertions)]
+        debug!("Opening BinForge file via mmap at {:?}", path.as_ref());
+
         let file = File::open(path)?;
-        // SAFETY: файл открыт только для чтения; вызывающий код не должен изменять его извне во время жизни Mmap.
+        // SAFETY: file is opened read-only; caller must not mutate the underlying file while Mmap is alive.
         let mmap = unsafe { Mmap::map(&file)? };
         Self::open(Cursor::new(mmap), cipher_key)
+    }
+
+    /// Decodes all records in parallel using `rayon` directly from the zero-copy `Mmap` buffer.
+    pub fn get_all(&self) -> BFResult<HashMap<String, Value>> {
+        let slice: &[u8] = self.stream.get_ref().as_ref();
+        let cipher_key = self.cipher_key.as_ref();
+
+        #[cfg(debug_assertions)]
+        debug!(
+            "Parallel mmap get_all started for {} records",
+            self.table.records.len()
+        );
+
+        let items: Vec<BFResult<(String, Value)>> = self
+            .table
+            .records
+            .par_iter()
+            .map(|(key, record)| {
+                let stored_size = record.mask.stored_size.ok_or_else(|| {
+                    BinForgeError::InvalidData("Missing stored_size in record".into())
+                })? as usize;
+                let start = record.offset as usize;
+                let end = start
+                    .checked_add(stored_size)
+                    .ok_or_else(|| BinForgeError::InvalidData("Record offset overflow".into()))?;
+                if end > slice.len() {
+                    return Err(BinForgeError::InvalidData(format!(
+                        "Record '{key}' exceeds archive bounds"
+                    )));
+                }
+                let raw = unpack_entry(&slice[start..end], record.mask.clone(), cipher_key)?;
+                let decoded = Value::read_from(&mut raw.as_slice(), record.val_type)?;
+                let hydrated = self.hydrate_value(decoded)?;
+                Ok((key.clone(), hydrated))
+            })
+            .collect();
+
+        let mut out = HashMap::with_capacity(items.len());
+        for item in items {
+            let (k, v) = item?;
+            out.insert(k, v);
+        }
+
+        #[cfg(debug_assertions)]
+        debug!("Parallel mmap get_all completed ({} records)", out.len());
+
+        Ok(out)
+    }
+
+    /// Decodes a batch of keys in parallel using `rayon` directly from the zero-copy `Mmap` buffer.
+    pub fn get_many<I, K>(&self, keys: I) -> BFResult<HashMap<String, Value>>
+    where
+        I: IntoIterator<Item = K>,
+        K: AsRef<str>,
+    {
+        let key_list: Vec<String> = keys.into_iter().map(|k| k.as_ref().to_string()).collect();
+        let slice: &[u8] = self.stream.get_ref().as_ref();
+        let cipher_key = self.cipher_key.as_ref();
+
+        #[cfg(debug_assertions)]
+        debug!("Parallel mmap get_many started for {} keys", key_list.len());
+
+        let items: Vec<BFResult<(String, Value)>> = key_list
+            .into_par_iter()
+            .map(|key| {
+                let record = self
+                    .table
+                    .records
+                    .get(&key)
+                    .ok_or_else(|| BinForgeError::KeyNotFound(key.clone()))?;
+                let stored_size = record.mask.stored_size.ok_or_else(|| {
+                    BinForgeError::InvalidData("Missing stored_size in record".into())
+                })? as usize;
+                let start = record.offset as usize;
+                let end = start
+                    .checked_add(stored_size)
+                    .ok_or_else(|| BinForgeError::InvalidData("Record offset overflow".into()))?;
+                if end > slice.len() {
+                    return Err(BinForgeError::InvalidData(format!(
+                        "Record '{key}' exceeds archive bounds"
+                    )));
+                }
+                let raw = unpack_entry(&slice[start..end], record.mask.clone(), cipher_key)?;
+                let decoded = Value::read_from(&mut raw.as_slice(), record.val_type)?;
+                let hydrated = self.hydrate_value(decoded)?;
+                Ok((key, hydrated))
+            })
+            .collect();
+
+        let mut out = HashMap::with_capacity(items.len());
+        for item in items {
+            let (k, v) = item?;
+            out.insert(k, v);
+        }
+        Ok(out)
     }
 }
 
 impl<S: Read + Seek> BinForge<S> {
-    /// Открывает поток только для чтения (без авто-flush в Drop).
+    /// Opens a read-only stream (without automatic flush on Drop).
     pub fn open(mut stream: S, cipher_key: Option<[u8; 32]>) -> BFResult<Self> {
         stream.rewind()?;
         let head = Head::read_from(&mut stream)?;
@@ -76,6 +191,15 @@ impl<S: Read + Seek> BinForge<S> {
             head.flags.has_global_hash,
             head.flags.struct_mode,
         )?;
+
+        #[cfg(debug_assertions)]
+        debug!(
+            "Opened archive: {} records, {} schemas, table_offset={}, table_size={}",
+            table.records.len(),
+            table.schemas.len(),
+            head.table_offset,
+            head.table_size
+        );
 
         Ok(Self {
             stream,
@@ -95,7 +219,19 @@ impl<S: Read + Seek> BinForge<S> {
         self.table.schemas.values().find(|s| s.name == name)
     }
 
-    /// Читает сырое значение без разворачивания `Value::Struct` в `Value::Map`.
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.table.records.keys()
+    }
+
+    pub fn len(&self) -> usize {
+        self.table.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.table.records.is_empty()
+    }
+
+    /// Reads the raw stored value without hydrating `Value::Struct` into `Value::Map`.
     pub fn get_raw_value(&mut self, key: &str) -> BFResult<Value> {
         let record = self
             .table
@@ -108,6 +244,12 @@ impl<S: Read + Seek> BinForge<S> {
             .stored_size
             .ok_or_else(|| BinForgeError::InvalidData("Missing stored_size in record".into()))?;
 
+        #[cfg(debug_assertions)]
+        debug!(
+            "Reading raw key='{key}' type={} offset={} size={}",
+            record.val_type, record.offset, stored_size
+        );
+
         let mut buf = vec![0u8; stored_size as usize];
         self.stream.seek(SeekFrom::Start(record.offset))?;
         self.stream.read_exact(&mut buf)?;
@@ -116,7 +258,7 @@ impl<S: Read + Seek> BinForge<S> {
         Value::read_from(&mut raw.as_slice(), record.val_type)
     }
 
-    /// Читает значение по ключу; если это `Value::Struct`, распаковывает и разворачивает поля в `Value::Map`.
+    /// Reads a value by key and hydrates `Value::Struct` fields into `Value::Map`.
     pub fn get_value(&mut self, key: &str) -> BFResult<Value> {
         let val = self.get_raw_value(key)?;
         self.hydrate_value(val)
@@ -124,21 +266,27 @@ impl<S: Read + Seek> BinForge<S> {
 
     fn hydrate_value(&self, val: Value) -> BFResult<Value> {
         match val {
-            Value::Struct(struct_id, fields) => {
+            Value::Struct(struct_id, _index_width, fields) => {
                 let schema = self.table.schemas.get(&struct_id).ok_or_else(|| {
                     BinForgeError::InvalidData(format!("Unknown struct schema id: {struct_id}"))
                 })?;
 
                 let mut map = HashMap::with_capacity(fields.len());
-                for (idx, pf) in fields.into_iter().enumerate() {
+                for pf in fields {
+                    let idx = pf.field_index as usize;
                     let field_name = schema.fields.get(idx).cloned().ok_or_else(|| {
                         BinForgeError::InvalidData(format!(
                             "Struct '{}' field index {idx} out of bounds",
                             schema.name
                         ))
                     })?;
-                    let raw = unpack_entry(&pf.data, pf.mask, self.cipher_key.as_ref())?;
-                    let decoded = Value::read_from(&mut raw.as_slice(), pf.val_type)?;
+
+                    let decoded = if let Some(inline_val) = pf.inline_value {
+                        inline_val
+                    } else {
+                        let raw = unpack_entry(&pf.data, pf.mask, self.cipher_key.as_ref())?;
+                        Value::read_from(&mut raw.as_slice(), pf.val_type)?
+                    };
                     map.insert(field_name, self.hydrate_value(decoded)?);
                 }
                 Ok(Value::Map(map))
@@ -172,6 +320,17 @@ impl<S: Read + Seek> BinForge<S> {
         T::try_from(self.get_value(key)?)
     }
 
+    /// Sequential fallback for reading all entries when using a generic `Read + Seek` stream.
+    pub fn get_all_seq(&mut self) -> BFResult<HashMap<String, Value>> {
+        let keys: Vec<String> = self.table.records.keys().cloned().collect();
+        let mut out = HashMap::with_capacity(keys.len());
+        for key in keys {
+            let val = self.get_value(&key)?;
+            out.insert(key, val);
+        }
+        Ok(out)
+    }
+
     pub fn verify(&mut self, key: &str) -> BFResult<bool> {
         let record = self
             .table
@@ -199,9 +358,9 @@ impl<S: Read + Seek> BinForge<S> {
         Ok(verify_hash(&raw, &expected_hash))
     }
 
-    /// Проверяет SHA-256 хеш отдельного поля внутри записи-структуры.
+    /// Verifies the SHA-256 digest of a single field inside a `Struct` record.
     pub fn verify_field(&mut self, key: &str, field_name: &str) -> BFResult<bool> {
-        let Value::Struct(struct_id, fields) = self.get_raw_value(key)? else {
+        let Value::Struct(struct_id, _width, fields) = self.get_raw_value(key)? else {
             return Err(BinForgeError::TypeMismatch {
                 expected: "Struct".to_string(),
                 actual: "non-Struct".to_string(),
@@ -221,11 +380,14 @@ impl<S: Read + Seek> BinForge<S> {
                     "Field '{field_name}' not found in struct '{}'",
                     schema.name
                 ))
-            })?;
+            })? as u64;
 
-        let pf = fields.get(idx).ok_or_else(|| {
-            BinForgeError::InvalidData(format!("Missing field index {idx} in record '{key}'"))
-        })?;
+        let pf = fields
+            .iter()
+            .find(|f| f.field_index == idx)
+            .ok_or_else(|| {
+                BinForgeError::InvalidData(format!("Missing field index {idx} in record '{key}'"))
+            })?;
 
         let expected_hash = pf.mask.sha256.ok_or_else(|| {
             BinForgeError::InvalidData(format!(
@@ -237,7 +399,7 @@ impl<S: Read + Seek> BinForge<S> {
         Ok(verify_hash(&raw, &expected_hash))
     }
 
-    /// Проверяет одновременно хеш самой структуры (если задан) и хеши всех полей, у которых включён SHA-256.
+    /// Verifies both the top-level struct hash (if enabled) and all field-level SHA-256 hashes.
     pub fn verify_struct(&mut self, key: &str) -> BFResult<bool> {
         let record = self
             .table
@@ -249,7 +411,7 @@ impl<S: Read + Seek> BinForge<S> {
             return Ok(false);
         }
 
-        let Value::Struct(struct_id, fields) = self.get_raw_value(key)? else {
+        let Value::Struct(struct_id, _width, fields) = self.get_raw_value(key)? else {
             return Err(BinForgeError::TypeMismatch {
                 expected: "Struct".to_string(),
                 actual: "non-Struct".to_string(),
@@ -260,11 +422,11 @@ impl<S: Read + Seek> BinForge<S> {
             BinForgeError::InvalidData(format!("Unknown struct schema id: {struct_id}"))
         })?;
 
-        for (idx, pf) in fields.iter().enumerate() {
+        for pf in &fields {
             if let Some(expected_hash) = pf.mask.sha256 {
                 let raw = unpack_entry(&pf.data, pf.mask.clone(), self.cipher_key.as_ref())?;
                 if !verify_hash(&raw, &expected_hash) {
-                    let _ = schema.fields.get(idx);
+                    let _ = schema.fields.get(pf.field_index as usize);
                     return Ok(false);
                 }
             }
@@ -349,14 +511,14 @@ impl<S: Read + Write + Seek> BinForge<S> {
         })
     }
 
-    /// Открывает поток для чтения и записи (с авто-flush в Drop).
+    /// Opens a read-write stream with automatic flush on Drop.
     pub fn open_rw(stream: S, cipher_key: Option<[u8; 32]>) -> BFResult<Self> {
         let mut bf = Self::open(stream, cipher_key)?;
         bf.flush_fn = Some(Self::flush);
         Ok(bf)
     }
 
-    /// Регистрирует схему структуры с дефолтными опциями полей.
+    /// Registers a struct schema with default field options.
     pub fn register_struct<I, F>(&mut self, name: &str, fields: I) -> BFResult<u16>
     where
         I: IntoIterator<Item = F>,
@@ -366,21 +528,32 @@ impl<S: Read + Write + Seek> BinForge<S> {
             .into_iter()
             .map(|f| (f.into(), EntryOptions::default()))
             .collect();
-        self.register_struct_with_options(name, items)
+        self.register_struct_full(name, items, None)
     }
 
-    /// Регистрирует схему структуры с индивидуальными опциями хранения для каждого поля.
+    /// Registers a struct schema with per-field storage options.
     pub fn register_struct_with_options<I, F>(&mut self, name: &str, fields: I) -> BFResult<u16>
     where
         I: IntoIterator<Item = (F, EntryOptions)>,
         F: Into<String>,
     {
-        if let Some(existing) = self.table.schemas.values().find(|s| s.name == name) {
-            return Ok(existing.id);
-        }
+        self.register_struct_full(name, fields, None)
+    }
 
-        let next_id = self.table.schemas.keys().max().map(|m| m + 1).unwrap_or(0);
-
+    /// Registers a struct schema with per-field storage options and optional `field_capacity`
+    /// (reserving u8/u16/u32/u64 field index width for future schema expansion).
+    /// If an existing schema is updated with more fields than its current index width allows,
+    /// all existing records of that schema are automatically re-encoded to the wider index.
+    pub fn register_struct_full<I, F>(
+        &mut self,
+        name: &str,
+        fields: I,
+        field_capacity: Option<u64>,
+    ) -> BFResult<u16>
+    where
+        I: IntoIterator<Item = (F, EntryOptions)>,
+        F: Into<String>,
+    {
         let mut field_names = Vec::new();
         let mut field_options = Vec::new();
         for (f, opts) in fields {
@@ -388,12 +561,63 @@ impl<S: Read + Write + Seek> BinForge<S> {
             field_options.push(opts);
         }
 
+        if let Some(existing) = self
+            .table
+            .schemas
+            .values()
+            .find(|s| s.name == name)
+            .cloned()
+        {
+            if existing.fields == field_names
+                && existing.field_options == field_options
+                && existing.field_capacity == field_capacity
+            {
+                return Ok(existing.id);
+            }
+
+            let old_width = existing.index_width();
+            let updated = StructSchema {
+                id: existing.id,
+                name: name.to_string(),
+                fields: field_names,
+                field_options,
+                field_capacity: field_capacity.or(existing.field_capacity),
+            };
+            let new_width = updated.index_width();
+
+            #[cfg(debug_assertions)]
+            debug!(
+                "Updating StructSchema '{}' (id={}): old_width={:?}, new_width={:?}",
+                name, existing.id, old_width, new_width
+            );
+
+            self.table.schemas.insert(existing.id, updated);
+            self.dirty = true;
+
+            if new_width != old_width {
+                self.reencode_struct_records(existing.id)?;
+            }
+            return Ok(existing.id);
+        }
+
+        let next_id = self.table.schemas.keys().max().map(|m| m + 1).unwrap_or(0);
         let schema = StructSchema {
             id: next_id,
             name: name.to_string(),
             fields: field_names,
             field_options,
+            field_capacity,
         };
+
+        #[cfg(debug_assertions)]
+        debug!(
+            "Registered StructSchema '{}' id={} fields={} capacity={:?} width={:?}",
+            schema.name,
+            schema.id,
+            schema.fields.len(),
+            schema.field_capacity,
+            schema.index_width()
+        );
 
         self.head.flags.struct_mode = true;
         self.table.schemas.insert(next_id, schema);
@@ -401,19 +625,70 @@ impl<S: Read + Write + Seek> BinForge<S> {
         Ok(next_id)
     }
 
-    fn pack_field_value(&self, val: Value, opts: &EntryOptions) -> BFResult<PackedField> {
-        let val_type = val.val_type();
-        let mut raw = Vec::new();
-        val.write_to(&mut raw, opts.capacity.map(u128::from))?;
-        let (data, mask) = pack_entry(&raw, opts, self.cipher_key.as_ref())?;
-        Ok(PackedField {
-            val_type,
-            mask,
-            data,
-        })
+    fn reencode_struct_records(&mut self, target_schema_id: u16) -> BFResult<()> {
+        let keys: Vec<String> = self
+            .table
+            .records
+            .iter()
+            .filter(|(_, r)| r.val_type == ValueType::Struct)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        #[cfg(debug_assertions)]
+        debug!(
+            "Re-encoding {} struct records for schema_id={}",
+            keys.len(),
+            target_schema_id
+        );
+
+        for key in keys {
+            let raw = self.get_raw_value(&key)?;
+            if let Value::Struct(sid, _, _) = &raw
+                && *sid == target_schema_id
+            {
+                let hydrated = self.hydrate_value(raw)?;
+                self.set_with(&key, hydrated, EntryOptions::default())?;
+            }
+        }
+        Ok(())
     }
 
-    /// Собирает `Value::Struct` из пар `(имя_поля, значение)` с применением опций схемы.
+    fn pack_field_value(
+        &self,
+        field_index: u64,
+        val: Value,
+        opts: &EntryOptions,
+    ) -> BFResult<PackedField> {
+        let val_type = val.val_type();
+        let is_plain = !opts.compress
+            && !opts.encrypt
+            && !opts.hash
+            && opts.capacity.is_none()
+            && opts.parent.is_none();
+
+        if is_plain {
+            Ok(PackedField {
+                field_index,
+                val_type,
+                mask: OptionsMask::default(),
+                data: Vec::new(),
+                inline_value: Some(val),
+            })
+        } else {
+            let mut raw = Vec::new();
+            val.write_to(&mut raw, opts.capacity.map(u128::from))?;
+            let (data, mask) = pack_entry(&raw, opts, self.cipher_key.as_ref())?;
+            Ok(PackedField {
+                field_index,
+                val_type,
+                mask,
+                data,
+                inline_value: None,
+            })
+        }
+    }
+
+    /// Builds `Value::Struct` from `(field_name, value)` pairs using schema options.
     pub fn make_struct<I, K, V>(&self, struct_name: &str, fields: I) -> BFResult<Value>
     where
         I: IntoIterator<Item = (K, V)>,
@@ -424,7 +699,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
         self.make_struct_entries(struct_name, entries)
     }
 
-    /// Собирает `Value::Struct` с возможностью задать индивидуальные опции (`Entry`) на каждом поле.
+    /// Builds `Value::Struct` supporting per-field `Entry` overrides.
     pub fn make_struct_entries<I, K, E>(&self, struct_name: &str, fields: I) -> BFResult<Value>
     where
         I: IntoIterator<Item = (K, E)>,
@@ -474,13 +749,17 @@ impl<S: Read + Write + Seek> BinForge<S> {
             };
 
             let val = self.compact_value(entry.value)?;
-            packed_fields.push(self.pack_field_value(val, &effective_opts)?);
+            packed_fields.push(self.pack_field_value(idx as u64, val, &effective_opts)?);
         }
 
-        Ok(Value::Struct(schema.id, packed_fields))
+        Ok(Value::Struct(
+            schema.id,
+            schema.index_width(),
+            packed_fields,
+        ))
     }
 
-    /// Собирает структуру с опциями полей и сразу записывает её с общими опциями структуры `struct_opts`.
+    /// Packs a struct with field options and writes it under `key` with top-level `struct_opts`.
     pub fn set_struct<I, K, E>(
         &mut self,
         key: &str,
@@ -495,6 +774,19 @@ impl<S: Read + Write + Seek> BinForge<S> {
     {
         let struct_val = self.make_struct_entries(struct_name, fields)?;
         self.set_with(key, struct_val, struct_opts)
+    }
+
+    /// Writes a `#[derive(Struct)]` value directly, auto-registering its schema if needed.
+    pub fn set_typed<T: BinForgeStruct>(
+        &mut self,
+        key: &str,
+        item: T,
+        opts: EntryOptions,
+    ) -> BFResult<()> {
+        if self.schema_by_name(T::struct_name()).is_none() {
+            self.register_type::<T>()?;
+        }
+        self.set_struct(key, T::struct_name(), item.into_entries(), opts)
     }
 
     fn compact_value(&self, val: Value) -> BFResult<Value> {
@@ -521,9 +813,9 @@ impl<S: Read + Write + Seek> BinForge<S> {
                         let field_val = map.remove(field).unwrap_or(Value::Null);
                         let compacted = self.compact_value(field_val)?;
                         let f_opts = schema.field_options.get(idx).cloned().unwrap_or_default();
-                        packed_fields.push(self.pack_field_value(compacted, &f_opts)?);
+                        packed_fields.push(self.pack_field_value(idx as u64, compacted, &f_opts)?);
                     }
-                    Ok(Value::Struct(id, packed_fields))
+                    Ok(Value::Struct(id, schema.index_width(), packed_fields))
                 } else {
                     let mut compacted = HashMap::with_capacity(map.len());
                     for (k, v) in map {
@@ -596,6 +888,9 @@ impl<S: Read + Write + Seek> BinForge<S> {
             let compacted = self.compact_value(entry.value)?;
             items.push((key_str, compacted, resolved));
         }
+
+        #[cfg(debug_assertions)]
+        debug!("Parallel set_many encoding {} entries", items.len());
 
         let cipher_key = self.cipher_key.as_ref();
 
@@ -740,6 +1035,12 @@ impl<S: Read + Write + Seek> BinForge<S> {
             self.head.table_offset += new_slot;
             (end, new_slot)
         };
+
+        #[cfg(debug_assertions)]
+        debug!(
+            "Write record key='{key}' type={val_type} offset={offset} packed_len={} slot={target_slot}",
+            packed.len()
+        );
 
         self.stream.seek(SeekFrom::Start(offset))?;
         self.stream.write_all(&packed)?;
@@ -900,7 +1201,143 @@ impl<S: Read + Write + Seek> BinForge<S> {
         self.stream.flush()?;
         self.dirty = false;
 
+        #[cfg(debug_assertions)]
+        debug!(
+            "Flushed TOC: table_offset={}, table_size={}, records={}",
+            self.head.table_offset,
+            self.head.table_size,
+            self.table.records.len()
+        );
+
         Ok(())
+    }
+}
+
+impl<S: Read + Write + Seek> RegisterStructExt for BinForge<S> {
+    fn register_type<T: BinForgeStruct>(&mut self) -> BFResult<u16> {
+        self.register_struct_full(T::struct_name(), T::field_schema(), T::field_capacity())
+    }
+
+    fn register_type_with_capacity<T: BinForgeStruct>(&mut self, capacity: u64) -> BFResult<u16> {
+        self.register_struct_full(T::struct_name(), T::field_schema(), Some(capacity))
+    }
+}
+
+impl BinForge<Cursor<Mmap>> {
+    /// Returns zero-copy slices (or unpacked buffers if compressed/encrypted) for all records
+    /// in parallel via `rayon`, skipping intermediate `Value` and `HashMap` allocations.
+    pub fn unpack_all_raw(&self) -> BFResult<Vec<RawEntry<'_>>> {
+        let slice: &[u8] = self.stream.get_ref().as_ref();
+        let cipher_key = self.cipher_key.as_ref();
+
+        self.table
+            .records
+            .par_iter()
+            .map(|(key, record)| {
+                let stored_size = record.mask.stored_size.ok_or_else(|| {
+                    BinForgeError::InvalidData("Missing stored_size in record".into())
+                })? as usize;
+                let start = record.offset as usize;
+                let end = start
+                    .checked_add(stored_size)
+                    .ok_or_else(|| BinForgeError::InvalidData("Record offset overflow".into()))?;
+                if end > slice.len() {
+                    return Err(BinForgeError::InvalidData(format!(
+                        "Record '{key}' exceeds archive bounds"
+                    )));
+                }
+
+                let raw_cow = if record.mask.nonce.is_none() && record.mask.raw_size.is_none() {
+                    // Pure zero-copy slice directly from mmap!
+                    Cow::Borrowed(&slice[start..end])
+                } else {
+                    let unpacked =
+                        unpack_entry(&slice[start..end], record.mask.clone(), cipher_key)?;
+                    Cow::Owned(unpacked)
+                };
+
+                Ok((key.as_str(), record.val_type, raw_cow))
+            })
+            .collect()
+    }
+
+    /// Returns zero-copy slices (or unpacked buffers) for a subset of keys in parallel via `rayon`.
+    pub fn unpack_many_raw<'a>(&'a self, keys: &'a [String]) -> BFResult<Vec<RawEntry<'a>>> {
+        let slice: &[u8] = self.stream.get_ref().as_ref();
+        let cipher_key = self.cipher_key.as_ref();
+
+        keys.par_iter()
+            .map(|key| {
+                let record = self
+                    .table
+                    .records
+                    .get(key)
+                    .ok_or_else(|| BinForgeError::KeyNotFound(key.clone()))?;
+                let stored_size = record.mask.stored_size.ok_or_else(|| {
+                    BinForgeError::InvalidData("Missing stored_size in record".into())
+                })? as usize;
+                let start = record.offset as usize;
+                let end = start
+                    .checked_add(stored_size)
+                    .ok_or_else(|| BinForgeError::InvalidData("Record offset overflow".into()))?;
+                if end > slice.len() {
+                    return Err(BinForgeError::InvalidData(format!(
+                        "Record '{key}' exceeds archive bounds"
+                    )));
+                }
+
+                let raw_cow = if record.mask.nonce.is_none() && record.mask.raw_size.is_none() {
+                    Cow::Borrowed(&slice[start..end])
+                } else {
+                    let unpacked =
+                        unpack_entry(&slice[start..end], record.mask.clone(), cipher_key)?;
+                    Cow::Owned(unpacked)
+                };
+
+                Ok((key.as_str(), record.val_type, raw_cow))
+            })
+            .collect()
+    }
+
+    /// Returns a zero-copy slice (or unpacked buffer) for a single key directly from `mmap`.
+    pub fn unpack_one_raw(&self, key: &str) -> BFResult<(ValueType, Cow<'_, [u8]>)> {
+        let slice: &[u8] = self.stream.get_ref().as_ref();
+        let record = self
+            .table
+            .records
+            .get(key)
+            .ok_or_else(|| BinForgeError::KeyNotFound(key.to_string()))?;
+        let stored_size = record
+            .mask
+            .stored_size
+            .ok_or_else(|| BinForgeError::InvalidData("Missing stored_size in record".into()))?
+            as usize;
+        let start = record.offset as usize;
+        let end = start
+            .checked_add(stored_size)
+            .ok_or_else(|| BinForgeError::InvalidData("Record offset overflow".into()))?;
+        if end > slice.len() {
+            return Err(BinForgeError::InvalidData(format!(
+                "Record '{key}' exceeds archive bounds"
+            )));
+        }
+
+        let raw_cow = if record.mask.nonce.is_none() && record.mask.raw_size.is_none() {
+            Cow::Borrowed(&slice[start..end])
+        } else {
+            let unpacked = unpack_entry(
+                &slice[start..end],
+                record.mask.clone(),
+                self.cipher_key.as_ref(),
+            )?;
+            Cow::Owned(unpacked)
+        };
+
+        Ok((record.val_type, raw_cow))
+    }
+
+    pub fn cipher_key(&self) -> Option<&[u8; 32]> {
+        self.cipher_key.as_ref()
     }
 }
 

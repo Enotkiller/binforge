@@ -1,3 +1,4 @@
+use crate::error::BFResult;
 use crate::value::{Value, ValueType};
 use std::collections::HashMap;
 use std::fmt;
@@ -21,6 +22,41 @@ pub mod options_mask {
     pub const NONCE: u8 = 1 << 3;
     pub const SHA256: u8 = 1 << 4;
     pub const PARENT: u8 = 1 << 5;
+}
+
+/// Dynamic integer width used to encode field indices inside a `Struct` record.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FieldIndexWidth {
+    U8 = 1,
+    U16 = 2,
+    U32 = 4,
+    U64 = 8,
+}
+
+impl FieldIndexWidth {
+    /// Picks the smallest integer width capable of indexing `max_fields` fields.
+    pub fn for_capacity(max_fields: usize) -> Self {
+        if max_fields <= u8::MAX as usize {
+            Self::U8
+        } else if max_fields <= u16::MAX as usize {
+            Self::U16
+        } else if max_fields <= u32::MAX as usize {
+            Self::U32
+        } else {
+            Self::U64
+        }
+    }
+
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::U8),
+            2 => Some(Self::U16),
+            4 => Some(Self::U32),
+            8 => Some(Self::U64),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +87,18 @@ pub struct OptionsMask {
     pub parent: Option<String>,
 }
 
+impl OptionsMask {
+    /// Returns true if the field has no extra options (compression, encryption, hash, capacity, parent)
+    /// and can be stored inline without a per-field `OptionsMask` header.
+    pub fn is_plain_inline(&self) -> bool {
+        self.raw_size.is_none()
+            && self.capacity.is_none()
+            && self.nonce.is_none()
+            && self.sha256.is_none()
+            && self.parent.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
     pub key: String,
@@ -65,6 +113,19 @@ pub struct StructSchema {
     pub name: String,
     pub fields: Vec<String>,
     pub field_options: Vec<EntryOptions>,
+    /// Optional reserved capacity for the maximum number of fields in this schema.
+    pub field_capacity: Option<u64>,
+}
+
+impl StructSchema {
+    /// Returns the effective index width for this schema based on `field_capacity` and current field count.
+    pub fn index_width(&self) -> FieldIndexWidth {
+        let effective_max = self
+            .fields
+            .len()
+            .max(self.field_capacity.unwrap_or(0) as usize);
+        FieldIndexWidth::for_capacity(effective_max)
+    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -222,6 +283,22 @@ impl<V: Into<Value>> From<V> for Entry {
             options: None,
         }
     }
+}
+
+/// Trait implemented by `#[derive(binforge::Struct)]` to enable direct typed struct storage.
+pub trait BinForgeStruct: Sized + TryFrom<Value, Error = crate::error::BinForgeError> {
+    fn struct_name() -> &'static str;
+    fn field_schema() -> Vec<(String, EntryOptions)>;
+    fn into_entries(self) -> Vec<(String, Entry)>;
+    fn field_capacity() -> Option<u64> {
+        None
+    }
+}
+
+/// Helper to register a derived struct type directly on `BinForge`.
+pub trait RegisterStructExt {
+    fn register_type<T: BinForgeStruct>(&mut self) -> BFResult<u16>;
+    fn register_type_with_capacity<T: BinForgeStruct>(&mut self, capacity: u64) -> BFResult<u16>;
 }
 
 struct Hex<'a>(&'a [u8]);

@@ -98,9 +98,10 @@ dependencies = [
 
 [[package]]
 name = "binforge"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "aes-gcm",
+ "binforge-derive",
  "env_logger",
  "log",
  "memmap2",
@@ -112,8 +113,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "binforge-derive"
+version = "0.1.0-alpha.5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "binforge-py"
-version = "0.1.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "binforge",
  "memmap2",

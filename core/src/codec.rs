@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 
 use crate::error::{BFResult, BinForgeError};
 use crate::types::{
-    BASE_HEADER_SIZE, EntryOptions, Head, HeadFlags, MAGIC, OptionsMask, Record, StructSchema,
-    Table, VERSION, head_flags, options_mask,
+    BASE_HEADER_SIZE, EntryOptions, FieldIndexWidth, Head, HeadFlags, MAGIC, OptionsMask, Record,
+    StructSchema, Table, VERSION, head_flags, options_mask,
 };
 use crate::value::{PackedField, Value, ValueType};
 
@@ -274,9 +274,23 @@ impl Record {
 
 impl StructSchema {
     pub fn write_to<W: Write>(&self, w: &mut W) -> BFResult<()> {
+        #[cfg(debug_assertions)]
+        debug!(
+            "Write StructSchema id={} name='{}' fields={} capacity={:?} width={:?}",
+            self.id,
+            self.name,
+            self.fields.len(),
+            self.field_capacity,
+            self.index_width()
+        );
+
         w.write_all(&self.id.to_le_bytes())?;
         write_str_u16(w, &self.name)?;
-        let field_count = u16::try_from(self.fields.len())
+        w.write_all(&[u8::from(self.field_capacity.is_some())])?;
+        if let Some(cap) = self.field_capacity {
+            w.write_all(&cap.to_le_bytes())?;
+        }
+        let field_count = u32::try_from(self.fields.len())
             .map_err(|_| BinForgeError::InvalidData("Too many fields in struct".into()))?;
         w.write_all(&field_count.to_le_bytes())?;
         for (idx, field) in self.fields.iter().enumerate() {
@@ -297,13 +311,23 @@ impl StructSchema {
 
         let name = read_str_u16(r)?;
 
-        r.read_exact(&mut buf2)?;
-        let field_count = u16::from_le_bytes(buf2) as usize;
+        let mut cap_flag = [0u8; 1];
+        r.read_exact(&mut cap_flag)?;
+        let mut buf8 = [0u8; 8];
+        let field_capacity = if cap_flag[0] != 0 {
+            r.read_exact(&mut buf8)?;
+            Some(u64::from_le_bytes(buf8))
+        } else {
+            None
+        };
+
+        let mut buf4 = [0u8; 4];
+        r.read_exact(&mut buf4)?;
+        let field_count = u32::from_le_bytes(buf4) as usize;
         let mut fields = Vec::with_capacity(field_count);
         let mut field_options = Vec::with_capacity(field_count);
 
         let mut flag_buf = [0u8; 1];
-        let mut buf8 = [0u8; 8];
 
         for _ in 0..field_count {
             fields.push(read_str_u16(r)?);
@@ -326,12 +350,25 @@ impl StructSchema {
             });
         }
 
-        Ok(Self {
+        let schema = Self {
             id,
             name,
             fields,
             field_options,
-        })
+            field_capacity,
+        };
+
+        #[cfg(debug_assertions)]
+        debug!(
+            "Read StructSchema id={} name='{}' fields={} capacity={:?} width={:?}",
+            schema.id,
+            schema.name,
+            schema.fields.len(),
+            schema.field_capacity,
+            schema.index_width()
+        );
+
+        Ok(schema)
     }
 }
 
@@ -412,7 +449,7 @@ impl TryFrom<u8> for ValueType {
 
     fn try_from(v: u8) -> BFResult<Self> {
         #[cfg(debug_assertions)]
-        debug!("Value Type try from {v}");
+        debug!("ValueType try_from {v}");
         match v {
             0 => Ok(Self::Null),
             1 => Ok(Self::Bool),
@@ -445,8 +482,6 @@ impl TryFrom<u8> for ValueType {
 
 impl Value {
     pub fn val_type(&self) -> ValueType {
-        #[cfg(debug_assertions)]
-        debug!("Value type {self}");
         match self {
             Value::Null => ValueType::Null,
             Value::Bool(_) => ValueType::Bool,
@@ -469,7 +504,7 @@ impl Value {
             Value::Map(_) => ValueType::Map,
             Value::File(_) => ValueType::File,
             Value::Dir(_) => ValueType::Dir,
-            Value::Struct(_, _) => ValueType::Struct,
+            Value::Struct(_, _, _) => ValueType::Struct,
         }
     }
 
@@ -530,19 +565,26 @@ impl Value {
                     write_str_u16(w, path)?;
                 }
             }
-            Value::Struct(struct_id, fields) => {
+            Value::Struct(struct_id, index_width, fields) => {
                 w.write_all(&struct_id.to_le_bytes())?;
-                let count = u16::try_from(fields.len())
-                    .map_err(|_| BinForgeError::InvalidData("Too many struct fields".into()))?;
-                w.write_all(&count.to_le_bytes())?;
+                w.write_all(&[*index_width as u8])?;
+                write_field_index(w, fields.len() as u64, *index_width)?;
                 for pf in fields {
-                    w.write_all(&[pf.val_type as u8])?;
-                    pf.mask.write_to(w)?;
-                    let slot = (pf.data.len() as u64).max(pf.mask.capacity.unwrap_or(0));
-                    w.write_all(&pf.data)?;
-                    let pad = slot.saturating_sub(pf.data.len() as u64);
-                    if pad > 0 {
-                        std::io::copy(&mut std::io::repeat(0).take(pad), w)?;
+                    write_field_index(w, pf.field_index, *index_width)?;
+                    if let Some(inline_val) = &pf.inline_value {
+                        // Bit 7 = 0 => inline raw value without per-field OptionsMask overhead
+                        w.write_all(&[pf.val_type as u8])?;
+                        inline_val.write_to(w, None)?;
+                    } else {
+                        // Bit 7 = 1 => per-field OptionsMask + packed payload + slot padding
+                        w.write_all(&[(pf.val_type as u8) | 0x80])?;
+                        pf.mask.write_to(w)?;
+                        let slot = (pf.data.len() as u64).max(pf.mask.capacity.unwrap_or(0));
+                        w.write_all(&pf.data)?;
+                        let pad = slot.saturating_sub(pf.data.len() as u64);
+                        if pad > 0 {
+                            std::io::copy(&mut std::io::repeat(0).take(pad), w)?;
+                        }
                     }
                 }
             }
@@ -690,36 +732,108 @@ impl Value {
                 r.read_exact(&mut buf2)?;
                 let struct_id = u16::from_le_bytes(buf2);
 
-                r.read_exact(&mut buf2)?;
-                let count = u16::from_le_bytes(buf2) as usize;
+                let mut width_buf = [0u8; 1];
+                r.read_exact(&mut width_buf)?;
+                let index_width = FieldIndexWidth::from_byte(width_buf[0]).ok_or_else(|| {
+                    BinForgeError::InvalidData(format!(
+                        "Invalid struct field index width: {}",
+                        width_buf[0]
+                    ))
+                })?;
+
+                let count = read_field_index(r, index_width)? as usize;
                 let mut fields = Vec::with_capacity(count);
                 for _ in 0..count {
+                    let field_index = read_field_index(r, index_width)?;
                     let mut buf_type = [0u8; 1];
                     r.read_exact(&mut buf_type)?;
-                    let field_type = ValueType::try_from(buf_type[0])?;
-                    let mask = OptionsMask::read_from(r)?;
+                    let has_mask = (buf_type[0] & 0x80) != 0;
+                    let field_type = ValueType::try_from(buf_type[0] & 0x7F)?;
 
-                    let stored_size = mask.stored_size.ok_or_else(|| {
-                        BinForgeError::InvalidData("Missing stored_size in struct field".into())
-                    })?;
-                    let slot = stored_size.max(mask.capacity.unwrap_or(0));
+                    if !has_mask {
+                        let inline_val = Self::read_from(r, field_type)?;
+                        fields.push(PackedField {
+                            field_index,
+                            val_type: field_type,
+                            mask: OptionsMask::default(),
+                            data: Vec::new(),
+                            inline_value: Some(inline_val),
+                        });
+                    } else {
+                        let mask = OptionsMask::read_from(r)?;
+                        let stored_size = mask.stored_size.ok_or_else(|| {
+                            BinForgeError::InvalidData("Missing stored_size in struct field".into())
+                        })?;
+                        let slot = stored_size.max(mask.capacity.unwrap_or(0));
 
-                    let mut data = vec![0u8; stored_size as usize];
-                    r.read_exact(&mut data)?;
+                        let mut data = vec![0u8; stored_size as usize];
+                        r.read_exact(&mut data)?;
 
-                    let pad = slot.saturating_sub(stored_size);
-                    if pad > 0 {
-                        std::io::copy(&mut r.take(pad), &mut std::io::sink())?;
+                        let pad = slot.saturating_sub(stored_size);
+                        if pad > 0 {
+                            std::io::copy(&mut r.take(pad), &mut std::io::sink())?;
+                        }
+
+                        fields.push(PackedField {
+                            field_index,
+                            val_type: field_type,
+                            mask,
+                            data,
+                            inline_value: None,
+                        });
                     }
-
-                    fields.push(PackedField {
-                        val_type: field_type,
-                        mask,
-                        data,
-                    });
                 }
-                Ok(Self::Struct(struct_id, fields))
+                Ok(Self::Struct(struct_id, index_width, fields))
             }
+        }
+    }
+}
+
+fn write_field_index<W: Write>(w: &mut W, idx: u64, width: FieldIndexWidth) -> BFResult<()> {
+    match width {
+        FieldIndexWidth::U8 => {
+            let v = u8::try_from(idx)
+                .map_err(|_| BinForgeError::InvalidData("Field index exceeds u8".into()))?;
+            w.write_all(&[v])?;
+        }
+        FieldIndexWidth::U16 => {
+            let v = u16::try_from(idx)
+                .map_err(|_| BinForgeError::InvalidData("Field index exceeds u16".into()))?;
+            w.write_all(&v.to_le_bytes())?;
+        }
+        FieldIndexWidth::U32 => {
+            let v = u32::try_from(idx)
+                .map_err(|_| BinForgeError::InvalidData("Field index exceeds u32".into()))?;
+            w.write_all(&v.to_le_bytes())?;
+        }
+        FieldIndexWidth::U64 => {
+            w.write_all(&idx.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_field_index<R: Read>(r: &mut R, width: FieldIndexWidth) -> BFResult<u64> {
+    match width {
+        FieldIndexWidth::U8 => {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b)?;
+            Ok(b[0] as u64)
+        }
+        FieldIndexWidth::U16 => {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b)?;
+            Ok(u16::from_le_bytes(b) as u64)
+        }
+        FieldIndexWidth::U32 => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b) as u64)
+        }
+        FieldIndexWidth::U64 => {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
         }
     }
 }

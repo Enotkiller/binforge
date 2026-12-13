@@ -289,7 +289,7 @@ fn test_struct_mode_and_schemas() {
         // Проверяем, что на диске лежит именно компактный Value::Struct без строковых ключей
         assert!(matches!(
             bf.get_raw_value("player_1").unwrap(),
-            Value::Struct(sid, _) if sid == id
+            Value::Struct(sid, _, _) if sid == id
         ));
 
         id
@@ -302,4 +302,67 @@ fn test_struct_mode_and_schemas() {
     let loaded: HashMap<String, Value> = reopened.get("player_1").unwrap();
     assert_eq!(loaded["name"], Value::Str("Arthur".into()));
     assert_eq!(loaded["hp"], Value::I32(100));
+}
+
+#[test]
+fn test_derive_struct_dynamic_index_and_parallel_get_all() {
+    use binforge::{FieldIndexWidth, RegisterStructExt, Struct};
+
+    #[derive(Struct, Debug, PartialEq)]
+    struct Item {
+        id: u32,
+        #[binforge(capacity = 32)]
+        label: String,
+        tags: Vec<i32>,
+    }
+
+    let path = std::env::temp_dir().join(format!("binforge_derive_{}.bfrg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+
+    {
+        let mut bf = BinForge::create_file(&path, HeadFlags::default(), None).unwrap();
+        // <= 255 fields => 1-byte u8 field indices
+        bf.register_type_with_capacity::<Item>(255).unwrap();
+
+        bf.set_typed(
+            "item_1",
+            Item {
+                id: 10,
+                label: "Sword".into(),
+                tags: vec![1, 2, 3],
+            },
+            EntryOptions::default(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            bf.get_raw_value("item_1").unwrap(),
+            Value::Struct(_, FieldIndexWidth::U8, _)
+        ));
+
+        // Expand schema beyond 255 fields => automatically upgrades existing records to u16
+        let many_fields: Vec<String> = (0..300).map(|i| format!("f_{i}")).collect();
+        bf.register_struct("WideStruct", many_fields).unwrap();
+        assert_eq!(
+            bf.schema_by_name("WideStruct").unwrap().index_width(),
+            FieldIndexWidth::U16
+        );
+    }
+
+    let mut ro = BinForge::open_mmap(&path, None).unwrap();
+    let loaded: Item = ro.get("item_1").unwrap();
+    assert_eq!(
+        loaded,
+        Item {
+            id: 10,
+            label: "Sword".into(),
+            tags: vec![1, 2, 3],
+        }
+    );
+
+    let all = ro.get_all().unwrap();
+    assert_eq!(all.len(), 1);
+
+    drop(ro);
+    let _ = std::fs::remove_file(&path);
 }
