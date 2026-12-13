@@ -1,11 +1,10 @@
+use crate::value::{Value, ValueType};
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::value::{Value, ValueType};
-
 pub const MAGIC: &[u8; 4] = b"BFRG";
 pub const VERSION: u16 = 1;
-pub const BASE_HEADER_SIZE: u64 = 24; // magic(4) + version(2) + flags(2) + table_offset(8) + table_size(8)
+pub const BASE_HEADER_SIZE: u64 = 24;
 
 pub mod head_flags {
     pub const STRUCT_MODE: u16 = 1 << 0;
@@ -60,13 +59,22 @@ pub struct Record {
     pub mask: OptionsMask,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructSchema {
+    pub id: u16,
+    pub name: String,
+    pub fields: Vec<String>,
+    pub field_options: Vec<EntryOptions>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct Table {
     pub global_hash: Option<[u8; 32]>,
+    pub schemas: HashMap<u16, StructSchema>,
     pub records: HashMap<String, Record>,
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryOptions {
     pub compress: bool,
     pub encrypt: bool,
@@ -74,6 +82,21 @@ pub struct EntryOptions {
     pub capacity: Option<u64>,
     pub append_only: bool,
     pub parent: Option<String>,
+    pub inherit: bool,
+}
+
+impl Default for EntryOptions {
+    fn default() -> Self {
+        Self {
+            compress: false,
+            encrypt: false,
+            hash: false,
+            capacity: None,
+            append_only: false,
+            parent: None,
+            inherit: true,
+        }
+    }
 }
 
 impl EntryOptions {
@@ -110,10 +133,33 @@ impl EntryOptions {
         self.parent = Some(parent.into());
         self
     }
+
+    pub fn no_inherit(mut self) -> Self {
+        self.inherit = false;
+        self
+    }
+
+    pub fn to_flags_byte(&self) -> u8 {
+        let mut b = 0u8;
+        if self.compress {
+            b |= 1 << 0;
+        }
+        if self.encrypt {
+            b |= 1 << 1;
+        }
+        if self.hash {
+            b |= 1 << 2;
+        }
+        if self.capacity.is_some() {
+            b |= 1 << 3;
+        }
+        if self.append_only {
+            b |= 1 << 4;
+        }
+        b
+    }
 }
 
-/// Обёртка для пакетной записи словарей, где у части элементов свои опции,
-/// а у остальных — дефолтные. В Python/UniFFI пробрасывается как `Record(val).capacity(128).hash()`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub value: Value,
@@ -160,13 +206,20 @@ impl Entry {
             .append_only = true;
         self
     }
+
+    pub fn no_inherit(mut self) -> Self {
+        self.options
+            .get_or_insert_with(EntryOptions::default)
+            .inherit = false;
+        self
+    }
 }
 
 impl<V: Into<Value>> From<V> for Entry {
     fn from(val: V) -> Self {
         Self {
             value: val.into(),
-            options: None, // None = унаследует default_opts из set_many
+            options: None,
         }
     }
 }
@@ -201,13 +254,14 @@ impl fmt::Display for EntryOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "<EntryOptions: compress {}, encrypt {}, hash {}, capacity {}, append_only {}, parent {:?}>",
+            "<EntryOptions: compress {}, encrypt {}, hash {}, capacity {}, append_only {}, parent {:?}, inherit {}>",
             self.compress,
             self.encrypt,
             self.hash,
             self.capacity.unwrap_or(0),
             self.append_only,
             self.parent,
+            self.inherit,
         )
     }
 }

@@ -1,13 +1,14 @@
+#[cfg(debug_assertions)]
 use log::debug;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 use crate::error::{BFResult, BinForgeError};
 use crate::types::{
-    BASE_HEADER_SIZE, Head, HeadFlags, MAGIC, OptionsMask, Record, Table, VERSION, head_flags,
-    options_mask,
+    BASE_HEADER_SIZE, EntryOptions, Head, HeadFlags, MAGIC, OptionsMask, Record, StructSchema,
+    Table, VERSION, head_flags, options_mask,
 };
-use crate::value::{Value, ValueType};
+use crate::value::{PackedField, Value, ValueType};
 
 impl HeadFlags {
     pub fn get_size(&self) -> u64 {
@@ -271,8 +272,76 @@ impl Record {
     }
 }
 
+impl StructSchema {
+    pub fn write_to<W: Write>(&self, w: &mut W) -> BFResult<()> {
+        w.write_all(&self.id.to_le_bytes())?;
+        write_str_u16(w, &self.name)?;
+        let field_count = u16::try_from(self.fields.len())
+            .map_err(|_| BinForgeError::InvalidData("Too many fields in struct".into()))?;
+        w.write_all(&field_count.to_le_bytes())?;
+        for (idx, field) in self.fields.iter().enumerate() {
+            write_str_u16(w, field)?;
+            let opts = self.field_options.get(idx).cloned().unwrap_or_default();
+            w.write_all(&[opts.to_flags_byte()])?;
+            if let Some(cap) = opts.capacity {
+                w.write_all(&cap.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(r: &mut R) -> BFResult<Self> {
+        let mut buf2 = [0u8; 2];
+        r.read_exact(&mut buf2)?;
+        let id = u16::from_le_bytes(buf2);
+
+        let name = read_str_u16(r)?;
+
+        r.read_exact(&mut buf2)?;
+        let field_count = u16::from_le_bytes(buf2) as usize;
+        let mut fields = Vec::with_capacity(field_count);
+        let mut field_options = Vec::with_capacity(field_count);
+
+        let mut flag_buf = [0u8; 1];
+        let mut buf8 = [0u8; 8];
+
+        for _ in 0..field_count {
+            fields.push(read_str_u16(r)?);
+            r.read_exact(&mut flag_buf)?;
+            let f = flag_buf[0];
+            let capacity = if (f & (1 << 3)) != 0 {
+                r.read_exact(&mut buf8)?;
+                Some(u64::from_le_bytes(buf8))
+            } else {
+                None
+            };
+            field_options.push(EntryOptions {
+                compress: (f & (1 << 0)) != 0,
+                encrypt: (f & (1 << 1)) != 0,
+                hash: (f & (1 << 2)) != 0,
+                capacity,
+                append_only: (f & (1 << 4)) != 0,
+                parent: None,
+                inherit: true,
+            });
+        }
+
+        Ok(Self {
+            id,
+            name,
+            fields,
+            field_options,
+        })
+    }
+}
+
 impl Table {
-    pub fn write_to<W: Write>(&self, w: &mut W, has_global_hash: bool) -> BFResult<()> {
+    pub fn write_to<W: Write>(
+        &self,
+        w: &mut W,
+        has_global_hash: bool,
+        struct_mode: bool,
+    ) -> BFResult<()> {
         if has_global_hash {
             let hash = self.global_hash.as_ref().ok_or_else(|| {
                 BinForgeError::InvalidData(
@@ -282,6 +351,15 @@ impl Table {
             w.write_all(hash)?;
         }
 
+        if struct_mode {
+            let schema_count = u16::try_from(self.schemas.len())
+                .map_err(|_| BinForgeError::InvalidData("Too many struct schemas".into()))?;
+            w.write_all(&schema_count.to_le_bytes())?;
+            for schema in self.schemas.values() {
+                schema.write_to(w)?;
+            }
+        }
+
         write_len(w, self.records.len(), None)?;
         for record in self.records.values() {
             record.write_to(w)?;
@@ -289,7 +367,11 @@ impl Table {
         Ok(())
     }
 
-    pub fn read_from<R: Read>(r: &mut R, has_global_hash: bool) -> BFResult<Self> {
+    pub fn read_from<R: Read>(
+        r: &mut R,
+        has_global_hash: bool,
+        struct_mode: bool,
+    ) -> BFResult<Self> {
         let global_hash = if has_global_hash {
             let mut hash = [0u8; 32];
             r.read_exact(&mut hash)?;
@@ -297,6 +379,18 @@ impl Table {
         } else {
             None
         };
+
+        let mut schemas = HashMap::new();
+        if struct_mode {
+            let mut buf2 = [0u8; 2];
+            r.read_exact(&mut buf2)?;
+            let schema_count = u16::from_le_bytes(buf2) as usize;
+            schemas.reserve(schema_count);
+            for _ in 0..schema_count {
+                let schema = StructSchema::read_from(r)?;
+                schemas.insert(schema.id, schema);
+            }
+        }
 
         let len = read_len(r)?;
         let mut records = HashMap::with_capacity(len);
@@ -307,6 +401,7 @@ impl Table {
 
         Ok(Self {
             global_hash,
+            schemas,
             records,
         })
     }
@@ -340,6 +435,7 @@ impl TryFrom<u8> for ValueType {
             18 => Ok(Self::Map),
             19 => Ok(Self::File),
             20 => Ok(Self::Dir),
+            21 => Ok(Self::Struct),
             _ => Err(BinForgeError::InvalidData(format!(
                 "Unknown ValueType: {v}"
             ))),
@@ -373,6 +469,7 @@ impl Value {
             Value::Map(_) => ValueType::Map,
             Value::File(_) => ValueType::File,
             Value::Dir(_) => ValueType::Dir,
+            Value::Struct(_, _) => ValueType::Struct,
         }
     }
 
@@ -431,6 +528,22 @@ impl Value {
                 write_len(w, files.len(), capacity)?;
                 for path in files {
                     write_str_u16(w, path)?;
+                }
+            }
+            Value::Struct(struct_id, fields) => {
+                w.write_all(&struct_id.to_le_bytes())?;
+                let count = u16::try_from(fields.len())
+                    .map_err(|_| BinForgeError::InvalidData("Too many struct fields".into()))?;
+                w.write_all(&count.to_le_bytes())?;
+                for pf in fields {
+                    w.write_all(&[pf.val_type as u8])?;
+                    pf.mask.write_to(w)?;
+                    let slot = (pf.data.len() as u64).max(pf.mask.capacity.unwrap_or(0));
+                    w.write_all(&pf.data)?;
+                    let pad = slot.saturating_sub(pf.data.len() as u64);
+                    if pad > 0 {
+                        std::io::copy(&mut std::io::repeat(0).take(pad), w)?;
+                    }
                 }
             }
         }
@@ -571,6 +684,41 @@ impl Value {
                     files.push(read_str_u16(r)?);
                 }
                 Ok(Self::Dir(files))
+            }
+            ValueType::Struct => {
+                let mut buf2 = [0u8; 2];
+                r.read_exact(&mut buf2)?;
+                let struct_id = u16::from_le_bytes(buf2);
+
+                r.read_exact(&mut buf2)?;
+                let count = u16::from_le_bytes(buf2) as usize;
+                let mut fields = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut buf_type = [0u8; 1];
+                    r.read_exact(&mut buf_type)?;
+                    let field_type = ValueType::try_from(buf_type[0])?;
+                    let mask = OptionsMask::read_from(r)?;
+
+                    let stored_size = mask.stored_size.ok_or_else(|| {
+                        BinForgeError::InvalidData("Missing stored_size in struct field".into())
+                    })?;
+                    let slot = stored_size.max(mask.capacity.unwrap_or(0));
+
+                    let mut data = vec![0u8; stored_size as usize];
+                    r.read_exact(&mut data)?;
+
+                    let pad = slot.saturating_sub(stored_size);
+                    if pad > 0 {
+                        std::io::copy(&mut r.take(pad), &mut std::io::sink())?;
+                    }
+
+                    fields.push(PackedField {
+                        val_type: field_type,
+                        mask,
+                        data,
+                    });
+                }
+                Ok(Self::Struct(struct_id, fields))
             }
         }
     }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::error::{BFResult, BinForgeError};
+use crate::types::OptionsMask;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,14 @@ pub enum ValueType {
     Map = 18,
     File = 19,
     Dir = 20,
+    Struct = 21,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedField {
+    pub val_type: ValueType,
+    pub mask: OptionsMask,
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +61,7 @@ pub enum Value {
     Map(HashMap<String, Value>),
     File(Vec<u8>),
     Dir(Vec<String>),
+    Struct(u16, Vec<PackedField>),
 }
 
 impl fmt::Display for ValueType {
@@ -72,6 +82,7 @@ impl fmt::Display for Value {
             Value::Map(m) => write!(f, "<Map: {} pairs>", m.len()),
             Value::File(b) => write!(f, "<File: {} bytes>", b.len()),
             Value::Dir(files) => write!(f, "<Dir: {} files>", files.len()),
+            Value::Struct(id, fields) => write!(f, "<Struct#{id}: {} fields>", fields.len()),
             other => write!(f, "{other:?}"),
         }
     }

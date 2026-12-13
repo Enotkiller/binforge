@@ -248,3 +248,58 @@ fn test_open_mmap_readonly() {
     drop(mmap_bf);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn test_struct_mode_and_schemas() {
+    let mut disk = Vec::new();
+    let struct_id = {
+        let mut bf = BinForge::create(Cursor::new(&mut disk), HeadFlags::default(), None).unwrap();
+        let id = bf
+            .register_struct("Player", ["id", "name", "hp", "pos"])
+            .unwrap();
+
+        // Обычный HashMap автоматически сжимается в Value::Struct по зарегистрированной схеме
+        let mut p1 = HashMap::new();
+        p1.insert("id", Value::U32(1));
+        p1.insert("name", Value::Str("Arthur".into()));
+        p1.insert("hp", Value::I32(100));
+        p1.insert(
+            "pos",
+            Value::Array(binforge::ValueType::F64, vec![10.5.into(), 20.0.into()]),
+        );
+        bf.set("player_1", p1).unwrap();
+
+        // Явное создание через make_struct
+        let p2 = bf
+            .make_struct(
+                "Player",
+                [
+                    ("id", Value::U32(2)),
+                    ("name", Value::Str("Lancelot".into())),
+                    ("hp", Value::I32(120)),
+                    (
+                        "pos",
+                        Value::Array(binforge::ValueType::F64, vec![5.0.into(), 15.0.into()]),
+                    ),
+                ],
+            )
+            .unwrap();
+        bf.set("player_2", p2).unwrap();
+
+        // Проверяем, что на диске лежит именно компактный Value::Struct без строковых ключей
+        assert!(matches!(
+            bf.get_raw_value("player_1").unwrap(),
+            Value::Struct(sid, _) if sid == id
+        ));
+
+        id
+    };
+
+    let mut reopened = BinForge::open(Cursor::new(&mut disk), None).unwrap();
+    assert_eq!(reopened.schemas().len(), 1);
+    assert_eq!(reopened.schemas()[&struct_id].name, "Player");
+
+    let loaded: HashMap<String, Value> = reopened.get("player_1").unwrap();
+    assert_eq!(loaded["name"], Value::Str("Arthur".into()));
+    assert_eq!(loaded["hp"], Value::I32(100));
+}

@@ -8,7 +8,7 @@ pub mod value;
 pub use archive::BinForge;
 pub use error::{BFResult, BinForgeError};
 pub use types::{
-    BASE_HEADER_SIZE, Entry, EntryOptions, Head, HeadFlags, MAGIC, OptionsMask, Record, Table,
-    VERSION,
+    BASE_HEADER_SIZE, Entry, EntryOptions, Head, HeadFlags, MAGIC, OptionsMask, Record,
+    StructSchema, Table, VERSION,
 };
-pub use value::{Value, ValueType};
+pub use value::{PackedField, Value, ValueType};
