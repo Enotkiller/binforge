@@ -52,6 +52,22 @@ impl BinForge<File> {
         Self::create(file, flags, cipher_key)
     }
 
+    pub fn create_file_with_magic<P: AsRef<Path>>(
+        path: P,
+        flags: HeadFlags,
+        cipher_key: Option<[u8; 32]>,
+        custom_magic: Option<[u8; 4]>,
+    ) -> BFResult<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+
+        Self::create_with_magic(file, flags, cipher_key, custom_magic)
+    }
+
     pub fn open_file<P: AsRef<Path>>(path: P, cipher_key: Option<[u8; 32]>) -> BFResult<Self> {
         #[cfg(debug_assertions)]
         debug!("Opening BinForge file RW at {:?}", path.as_ref());
@@ -209,6 +225,10 @@ impl<S: Read + Seek> BinForge<S> {
             dirty: false,
             flush_fn: None,
         })
+    }
+
+    pub fn custom_magic(&self) -> Option<&[u8; 4]> {
+        self.head.custom_magic.as_ref()
     }
 
     pub fn schemas(&self) -> &HashMap<u16, StructSchema> {
@@ -493,6 +513,37 @@ impl<S: Read + Write + Seek> BinForge<S> {
             table_offset: 0,
             table_size: 0,
             custom_magic: None,
+            global_nonce: None,
+        };
+
+        head.table_offset = head.disk_size();
+
+        stream.rewind()?;
+        head.write_to(&mut stream)?;
+
+        Ok(Self {
+            stream,
+            head,
+            table: Table::default(),
+            cipher_key,
+            dirty: true,
+            flush_fn: Some(Self::flush),
+        })
+    }
+
+    pub fn create_with_magic(
+        mut stream: S,
+        mut flags: HeadFlags,
+        cipher_key: Option<[u8; 32]>,
+        custom_magic: Option<[u8; 4]>,
+    ) -> BFResult<Self> {
+        flags.has_custom_magic = custom_magic.is_some();
+
+        let mut head = Head {
+            flags,
+            table_offset: 0,
+            table_size: 0,
+            custom_magic,
             global_nonce: None,
         };
 

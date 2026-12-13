@@ -57,4 +57,6 @@ cd python && uv run python examples/files_and_dirs.py
 
 # 4. Performance & disk-size benchmark (JSON vs Map Mode vs Struct Mode)
 cd python && uv run python bench_json.py
+
+cd python && uv run examples/config_comparison.py
 ```

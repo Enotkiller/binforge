@@ -40,6 +40,77 @@ fn parse_cipher_key(key: Option<&[u8]>) -> PyResult<Option<[u8; 32]>> {
     }
 }
 
+fn parse_custom_magic(magic: Option<&[u8]>) -> PyResult<Option<[u8; 4]>> {
+    match magic {
+        None => Ok(None),
+        Some(bytes) => {
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_| PyValueError::new_err("custom_magic must be exactly 4 bytes"))?;
+            Ok(Some(arr))
+        }
+    }
+}
+
+fn coerce_value_type(val: Value, target: ValueType) -> PyResult<Value> {
+    if val.val_type() == target {
+        return Ok(val);
+    }
+
+    let as_i128: Option<i128> = match &val {
+        Value::I8(v) => Some(*v as i128),
+        Value::I16(v) => Some(*v as i128),
+        Value::I32(v) => Some(*v as i128),
+        Value::I64(v) => Some(*v as i128),
+        Value::I128(v) => Some(*v),
+        Value::U8(v) => Some(*v as i128),
+        Value::U16(v) => Some(*v as i128),
+        Value::U32(v) => Some(*v as i128),
+        Value::U64(v) => Some(*v as i128),
+        _ => None,
+    };
+
+    if let Some(n) = as_i128 {
+        return match target {
+            ValueType::U8 => u8::try_from(n)
+                .map(Value::U8)
+                .map_err(|_| PyValueError::new_err("Value out of u8 range")),
+            ValueType::U16 => u16::try_from(n)
+                .map(Value::U16)
+                .map_err(|_| PyValueError::new_err("Value out of u16 range")),
+            ValueType::U32 => u32::try_from(n)
+                .map(Value::U32)
+                .map_err(|_| PyValueError::new_err("Value out of u32 range")),
+            ValueType::U64 => u64::try_from(n)
+                .map(Value::U64)
+                .map_err(|_| PyValueError::new_err("Value out of u64 range")),
+            ValueType::U128 => u128::try_from(n)
+                .map(Value::U128)
+                .map_err(|_| PyValueError::new_err("Value out of u128 range")),
+            ValueType::I8 => i8::try_from(n)
+                .map(Value::I8)
+                .map_err(|_| PyValueError::new_err("Value out of i8 range")),
+            ValueType::I16 => i16::try_from(n)
+                .map(Value::I16)
+                .map_err(|_| PyValueError::new_err("Value out of i16 range")),
+            ValueType::I32 => i32::try_from(n)
+                .map(Value::I32)
+                .map_err(|_| PyValueError::new_err("Value out of i32 range")),
+            ValueType::I64 => i64::try_from(n)
+                .map(Value::I64)
+                .map_err(|_| PyValueError::new_err("Value out of i64 range")),
+            ValueType::I128 => Ok(Value::I128(n)),
+            _ => Ok(val),
+        };
+    }
+
+    if let (Value::F64(f), ValueType::F32) = (&val, target) {
+        return Ok(Value::F32(*f as f32));
+    }
+
+    Ok(val)
+}
+
 /// Zero-allocation byte slice reader for direct single-pass decoding into Python objects.
 struct SliceReader<'a> {
     buf: &'a [u8],
@@ -303,7 +374,7 @@ fn build_interned_fields<'py>(
     out
 }
 
-fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+fn py_to_value(obj: &Bound<'_, PyAny>, compact_ints: bool) -> PyResult<Value> {
     if obj.is_none() {
         return Ok(Value::Null);
     }
@@ -311,6 +382,26 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Ok(Value::Bool(obj.extract::<bool>()?));
     }
     if obj.is_instance_of::<PyInt>() {
+        if compact_ints {
+            if let Ok(v) = obj.extract::<u8>() {
+                return Ok(Value::U8(v));
+            }
+            if let Ok(v) = obj.extract::<i8>() {
+                return Ok(Value::I8(v));
+            }
+            if let Ok(v) = obj.extract::<u16>() {
+                return Ok(Value::U16(v));
+            }
+            if let Ok(v) = obj.extract::<i16>() {
+                return Ok(Value::I16(v));
+            }
+            if let Ok(v) = obj.extract::<u32>() {
+                return Ok(Value::U32(v));
+            }
+            if let Ok(v) = obj.extract::<i32>() {
+                return Ok(Value::I32(v));
+            }
+        }
         if let Ok(v) = obj.extract::<i64>() {
             return Ok(Value::I64(v));
         }
@@ -337,7 +428,7 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if let Ok(list) = obj.cast::<PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list.iter() {
-            items.push(py_to_value(&item)?);
+            items.push(py_to_value(&item, compact_ints)?);
         }
         if let Some(first) = items.first() {
             let first_type = first.val_type();
@@ -350,7 +441,7 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if let Ok(tuple) = obj.cast::<PyTuple>() {
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
-            items.push(py_to_value(&item)?);
+            items.push(py_to_value(&item, compact_ints)?);
         }
         if let Some(first) = items.first() {
             let first_type = first.val_type();
@@ -364,7 +455,7 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         let mut map = HashMap::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             let key = k.extract::<String>()?;
-            map.insert(key, py_to_value(&v)?);
+            map.insert(key, py_to_value(&v, compact_ints)?);
         }
         return Ok(Value::Map(map));
     }
@@ -374,7 +465,7 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         for (k, _) in fields_dict.iter() {
             let key = k.extract::<String>()?;
             let field_val = obj.getattr(key.as_str())?;
-            map.insert(key, py_to_value(&field_val)?);
+            map.insert(key, py_to_value(&field_val, compact_ints)?);
         }
         return Ok(Value::Map(map));
     }
@@ -383,50 +474,6 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         "Unsupported Python type for BinForge: {}",
         obj.get_type().name()?
     )))
-}
-
-fn py_extract_field_entries(obj: &Bound<'_, PyAny>) -> PyResult<Option<Vec<(String, Entry)>>> {
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut out = Vec::with_capacity(dict.len());
-        for (k, v) in dict.iter() {
-            let fname = k.extract::<String>()?;
-            if let Ok(rec) = v.extract::<PyRecord>() {
-                out.push((
-                    fname,
-                    Entry {
-                        value: rec.value,
-                        options: Some(rec.opts),
-                    },
-                ));
-            } else {
-                out.push((fname, Entry::from(py_to_value(&v)?)));
-            }
-        }
-        return Ok(Some(out));
-    }
-
-    if let Ok(dc_fields) = obj.getattr("__dataclass_fields__") {
-        let fields_dict = dc_fields.cast::<PyDict>()?;
-        let mut out = Vec::with_capacity(fields_dict.len());
-        for (k, _) in fields_dict.iter() {
-            let fname = k.extract::<String>()?;
-            let fval = obj.getattr(fname.as_str())?;
-            if let Ok(rec) = fval.extract::<PyRecord>() {
-                out.push((
-                    fname,
-                    Entry {
-                        value: rec.value,
-                        options: Some(rec.opts),
-                    },
-                ));
-            } else {
-                out.push((fname, Entry::from(py_to_value(&fval)?)));
-            }
-        }
-        return Ok(Some(out));
-    }
-
-    Ok(None)
 }
 
 fn value_to_py<'py>(py: Python<'py>, val: Value) -> PyResult<Bound<'py, PyAny>> {
@@ -473,11 +520,24 @@ fn value_to_py<'py>(py: Python<'py>, val: Value) -> PyResult<Bound<'py, PyAny>> 
 }
 
 #[pyclass(name = "Record", from_py_object)]
-#[derive(Clone)]
 pub struct PyRecord {
     value: Value,
-    field_entries: Option<Vec<(String, Entry)>>,
+    raw_obj: Option<Py<PyAny>>,
     opts: EntryOptions,
+}
+
+impl Clone for PyRecord {
+    fn clone(&self) -> Self {
+        let raw_obj = self
+            .raw_obj
+            .as_ref()
+            .map(|obj| Python::attach(|py| obj.clone_ref(py)));
+        Self {
+            value: self.value.clone(),
+            raw_obj,
+            opts: self.opts.clone(),
+        }
+    }
 }
 
 #[pymethods]
@@ -485,18 +545,165 @@ impl PyRecord {
     #[new]
     #[pyo3(signature = (value = None))]
     fn new(value: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
-        let (val, field_entries) = match value {
-            Some(v) => {
-                let entries = py_extract_field_entries(v)?;
-                (py_to_value(v)?, entries)
-            }
+        let (val, raw_obj) = match value {
+            Some(v) => (py_to_value(v, false)?, Some(v.clone().unbind())),
             None => (Value::Null, None),
         };
         Ok(Self {
             value: val,
-            field_entries,
+            raw_obj,
             opts: EntryOptions::default(),
         })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn u8(val: u8) -> Self {
+        Self {
+            value: Value::U8(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn u16(val: u16) -> Self {
+        Self {
+            value: Value::U16(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn u32(val: u32) -> Self {
+        Self {
+            value: Value::U32(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn u64(val: u64) -> Self {
+        Self {
+            value: Value::U64(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn u128(val: u128) -> Self {
+        Self {
+            value: Value::U128(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn i8(val: i8) -> Self {
+        Self {
+            value: Value::I8(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn i16(val: i16) -> Self {
+        Self {
+            value: Value::I16(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn i32(val: i32) -> Self {
+        Self {
+            value: Value::I32(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn i64(val: i64) -> Self {
+        Self {
+            value: Value::I64(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0))]
+    fn i128(val: i128) -> Self {
+        Self {
+            value: Value::I128(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0.0))]
+    fn f32(val: f32) -> Self {
+        Self {
+            value: Value::F32(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = 0.0))]
+    fn f64(val: f64) -> Self {
+        Self {
+            value: Value::F64(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = false))]
+    fn bool(val: bool) -> Self {
+        Self {
+            value: Value::Bool(val),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = ""))]
+    fn str(val: &str) -> Self {
+        Self {
+            value: Value::Str(val.to_string()),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (val = None))]
+    fn bytes(val: Option<&[u8]>) -> Self {
+        Self {
+            value: Value::Bytes(val.unwrap_or(&[]).to_vec()),
+            raw_obj: None,
+            opts: EntryOptions::default(),
+        }
     }
 
     fn compress(mut slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
@@ -539,6 +746,8 @@ enum Engine {
 #[pyclass(name = "BinForge", unsendable)]
 pub struct PyBinForge {
     engine: Engine,
+    field_types: HashMap<(u16, String), ValueType>,
+    compact_ints: bool,
 }
 
 impl PyBinForge {
@@ -552,59 +761,128 @@ impl PyBinForge {
         }
     }
 
-    fn try_pack_matching_struct(
-        &mut self,
-        entries: Vec<(String, Entry)>,
-    ) -> PyResult<Option<Value>> {
-        let bf = self.rw()?;
+    /// Recursively converts a Python dataclass / dict into a `Value::Struct` if its keys
+    /// match a registered struct schema, applying field-level `Record` options and typed coercions.
+    fn pack_obj_or_value(&mut self, obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+        if let Ok(rec) = obj.extract::<PyRecord>() {
+            if let Some(raw) = &rec.raw_obj {
+                let bound = raw.bind(obj.py());
+                return self.pack_obj_or_value(bound);
+            }
+            return Ok(rec.value);
+        }
 
-        let matched_name = bf.schemas().values().find_map(|schema| {
-            if schema.fields.len() == entries.len()
-                && schema
-                    .fields
-                    .iter()
-                    .all(|f| entries.iter().any(|(k, _)| k == f))
-            {
-                Some(schema.name.clone())
+        let extracted_pairs: Option<Vec<(String, Bound<'_, PyAny>)>> =
+            if let Ok(dict) = obj.cast::<PyDict>() {
+                let mut pairs = Vec::with_capacity(dict.len());
+                for (k, v) in dict.iter() {
+                    pairs.push((k.extract::<String>()?, v));
+                }
+                Some(pairs)
+            } else if let Ok(dc_fields) = obj.getattr("__dataclass_fields__") {
+                let fields_dict = dc_fields.cast::<PyDict>()?;
+                let mut pairs = Vec::with_capacity(fields_dict.len());
+                for (k, _) in fields_dict.iter() {
+                    let fname = k.extract::<String>()?;
+                    let fval = obj.getattr(fname.as_str())?;
+                    pairs.push((fname, fval));
+                }
+                Some(pairs)
             } else {
                 None
-            }
-        });
+            };
 
-        if let Some(struct_name) = matched_name {
-            let val = bf
-                .make_struct_entries(&struct_name, entries)
-                .map_err(to_py_err)?;
-            Ok(Some(val))
-        } else {
-            Ok(None)
+        if let Some(pairs) = extracted_pairs {
+            let matched_schema = {
+                let bf = self.rw()?;
+                bf.schemas().values().find_map(|schema| {
+                    if schema.fields.len() == pairs.len()
+                        && schema
+                            .fields
+                            .iter()
+                            .all(|f| pairs.iter().any(|(k, _)| k == f))
+                    {
+                        Some((schema.id, schema.name.clone()))
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            if let Some((schema_id, struct_name)) = matched_schema {
+                let mut entries = Vec::with_capacity(pairs.len());
+                for (fname, fval) in pairs {
+                    let (mut val, opts) = if let Ok(rec) = fval.extract::<PyRecord>() {
+                        let inner = if let Some(raw) = &rec.raw_obj {
+                            self.pack_obj_or_value(raw.bind(fval.py()))?
+                        } else {
+                            rec.value
+                        };
+                        (inner, Some(rec.opts))
+                    } else {
+                        (self.pack_obj_or_value(&fval)?, None)
+                    };
+
+                    if let Some(&target_type) = self.field_types.get(&(schema_id, fname.clone())) {
+                        val = coerce_value_type(val, target_type)?;
+                    }
+
+                    entries.push((
+                        fname,
+                        Entry {
+                            value: val,
+                            options: opts,
+                        },
+                    ));
+                }
+
+                let bf = self.rw()?;
+                return bf
+                    .make_struct_entries(&struct_name, entries)
+                    .map_err(to_py_err);
+            }
         }
+
+        py_to_value(obj, self.compact_ints)
     }
 }
 
 #[pymethods]
 impl PyBinForge {
     #[staticmethod]
-    #[pyo3(signature = (path, cipher_key = None, struct_mode = false))]
-    fn create(path: &str, cipher_key: Option<&[u8]>, struct_mode: bool) -> PyResult<Self> {
+    #[pyo3(signature = (path, cipher_key = None, struct_mode = false, custom_magic = None, compact_ints = false))]
+    fn create(
+        path: &str,
+        cipher_key: Option<&[u8]>,
+        struct_mode: bool,
+        custom_magic: Option<&[u8]>,
+        compact_ints: bool,
+    ) -> PyResult<Self> {
         let key = parse_cipher_key(cipher_key)?;
+        let magic = parse_custom_magic(custom_magic)?;
         let flags = HeadFlags {
             struct_mode,
+            has_custom_magic: magic.is_some(),
             ..HeadFlags::default()
         };
-        let bf = CoreBinForge::create_file(path, flags, key).map_err(to_py_err)?;
+        let bf =
+            CoreBinForge::create_file_with_magic(path, flags, key, magic).map_err(to_py_err)?;
         Ok(Self {
             engine: Engine::ReadWrite(bf),
+            field_types: HashMap::new(),
+            compact_ints,
         })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (path, cipher_key = None))]
-    fn open(path: &str, cipher_key: Option<&[u8]>) -> PyResult<Self> {
+    #[pyo3(signature = (path, cipher_key = None, compact_ints = false))]
+    fn open(path: &str, cipher_key: Option<&[u8]>, compact_ints: bool) -> PyResult<Self> {
         let key = parse_cipher_key(cipher_key)?;
         let bf = CoreBinForge::open_file(path, key).map_err(to_py_err)?;
         Ok(Self {
             engine: Engine::ReadWrite(bf),
+            field_types: HashMap::new(),
+            compact_ints,
         })
     }
 
@@ -615,7 +893,19 @@ impl PyBinForge {
         let bf = CoreBinForge::open_mmap(path, key).map_err(to_py_err)?;
         Ok(Self {
             engine: Engine::ReadOnlyMmap(bf),
+            field_types: HashMap::new(),
+            compact_ints: false,
         })
+    }
+
+    #[getter]
+    fn custom_magic<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let magic = match &self.engine {
+            Engine::ReadWrite(bf) => bf.custom_magic(),
+            Engine::ReadOnlyMmap(bf) => bf.custom_magic(),
+            Engine::Closed => return Err(PyRuntimeError::new_err("Archive is already closed")),
+        };
+        Ok(magic.map(|m| PyBytes::new(py, m)))
     }
 
     /// Registers a struct schema by name + field list or by `@dataclass` / annotated class.
@@ -628,11 +918,16 @@ impl PyBinForge {
         field_capacity: Option<u64>,
     ) -> PyResult<u16> {
         let mut opts_map: HashMap<String, EntryOptions> = HashMap::new();
+        let mut typed_fields: Vec<(String, ValueType)> = Vec::new();
+
         if let Some(dict) = field_opts {
             for (k, v) in dict.iter() {
                 let fname = k.extract::<String>()?;
                 let rec = v.extract::<PyRecord>()?;
-                opts_map.insert(fname, rec.opts);
+                opts_map.insert(fname.clone(), rec.opts);
+                if rec.value.val_type() != ValueType::Null {
+                    typed_fields.push((fname, rec.value.val_type()));
+                }
             }
         }
 
@@ -669,9 +964,16 @@ impl PyBinForge {
             })
             .collect();
 
-        self.rw()?
+        let sid = self
+            .rw()?
             .register_struct_full(&name, paired, field_capacity)
-            .map_err(to_py_err)
+            .map_err(to_py_err)?;
+
+        for (fname, vtype) in typed_fields {
+            self.field_types.insert((sid, fname), vtype);
+        }
+
+        Ok(sid)
     }
 
     #[pyo3(signature = (key, struct_name, fields, opts = None))]
@@ -682,20 +984,40 @@ impl PyBinForge {
         fields: &Bound<'_, PyDict>,
         opts: Option<&PyRecord>,
     ) -> PyResult<()> {
+        let schema_id = self
+            .rw()?
+            .schemas()
+            .values()
+            .find(|s| s.name == struct_name)
+            .map(|s| s.id);
+
         let mut field_entries = Vec::with_capacity(fields.len());
         for (k, v) in fields.iter() {
             let fname = k.extract::<String>()?;
-            if let Ok(rec) = v.extract::<PyRecord>() {
-                field_entries.push((
-                    fname,
-                    Entry {
-                        value: rec.value,
-                        options: Some(rec.opts),
-                    },
-                ));
+            let (mut val, fopts) = if let Ok(rec) = v.extract::<PyRecord>() {
+                let inner = if let Some(raw) = &rec.raw_obj {
+                    self.pack_obj_or_value(raw.bind(v.py()))?
+                } else {
+                    rec.value
+                };
+                (inner, Some(rec.opts))
             } else {
-                field_entries.push((fname, Entry::from(py_to_value(&v)?)));
+                (self.pack_obj_or_value(&v)?, None)
+            };
+
+            if let Some(sid) = schema_id
+                && let Some(&target_type) = self.field_types.get(&(sid, fname.clone()))
+            {
+                val = coerce_value_type(val, target_type)?;
             }
+
+            field_entries.push((
+                fname,
+                Entry {
+                    value: val,
+                    options: fopts,
+                },
+            ));
         }
 
         let entry_opts = opts.map(|o| o.opts.clone()).unwrap_or_default();
@@ -724,12 +1046,8 @@ impl PyBinForge {
         opts: Option<&PyRecord>,
     ) -> PyResult<()> {
         if let Ok(rec) = value.extract::<PyRecord>() {
-            let final_val = if let Some(entries) = rec.field_entries {
-                if let Some(struct_val) = self.try_pack_matching_struct(entries)? {
-                    struct_val
-                } else {
-                    rec.value
-                }
+            let final_val = if let Some(raw) = &rec.raw_obj {
+                self.pack_obj_or_value(raw.bind(value.py()))?
             } else {
                 rec.value
             };
@@ -740,16 +1058,7 @@ impl PyBinForge {
         }
 
         let entry_opts = opts.map(|o| o.opts.clone()).unwrap_or_default();
-        if let Some(entries) = py_extract_field_entries(value)?
-            && let Some(struct_val) = self.try_pack_matching_struct(entries)?
-        {
-            return self
-                .rw()?
-                .set_with(key, struct_val, entry_opts)
-                .map_err(to_py_err);
-        }
-
-        let val = py_to_value(value)?;
+        let val = self.pack_obj_or_value(value)?;
         self.rw()?.set_with(key, val, entry_opts).map_err(to_py_err)
     }
 
@@ -765,12 +1074,8 @@ impl PyBinForge {
         for (k, v) in entries.iter() {
             let key = k.extract::<String>()?;
             if let Ok(rec) = v.extract::<PyRecord>() {
-                let final_val = if let Some(f_entries) = rec.field_entries {
-                    if let Some(struct_val) = self.try_pack_matching_struct(f_entries)? {
-                        struct_val
-                    } else {
-                        rec.value
-                    }
+                let final_val = if let Some(raw) = &rec.raw_obj {
+                    self.pack_obj_or_value(raw.bind(v.py()))?
                 } else {
                     rec.value
                 };
@@ -781,12 +1086,9 @@ impl PyBinForge {
                         options: Some(rec.opts),
                     },
                 ));
-            } else if let Some(f_entries) = py_extract_field_entries(&v)?
-                && let Some(struct_val) = self.try_pack_matching_struct(f_entries)?
-            {
-                batch.push((key, Entry::from(struct_val)));
             } else {
-                batch.push((key, Entry::from(py_to_value(&v)?)));
+                let val = self.pack_obj_or_value(&v)?;
+                batch.push((key, Entry::from(val)));
             }
         }
 
