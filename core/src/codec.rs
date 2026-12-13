@@ -1,7 +1,13 @@
+use log::debug;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
-use crate::prelude::*;
+use crate::error::{BFResult, BinForgeError};
+use crate::types::{
+    BASE_HEADER_SIZE, Head, HeadFlags, MAGIC, OptionsMask, Record, Table, VERSION, head_flags,
+    options_mask,
+};
+use crate::value::{Value, ValueType};
 
 impl HeadFlags {
     pub fn get_size(&self) -> u64 {
@@ -142,6 +148,9 @@ impl OptionsMask {
         if self.sha256.is_some() {
             mask |= options_mask::SHA256;
         }
+        if self.parent.is_some() {
+            mask |= options_mask::PARENT;
+        }
         mask
     }
 
@@ -162,6 +171,9 @@ impl OptionsMask {
         }
         if let Some(sha) = &self.sha256 {
             w.write_all(sha)?;
+        }
+        if let Some(parent) = &self.parent {
+            write_str_u16(w, parent)?;
         }
 
         Ok(())
@@ -211,12 +223,19 @@ impl OptionsMask {
             None
         };
 
+        let parent = if (mask & options_mask::PARENT) != 0 {
+            Some(read_str_u16(r)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             raw_size,
             stored_size,
             capacity,
             nonce,
             sha256,
+            parent,
         })
     }
 }
@@ -319,6 +338,8 @@ impl TryFrom<u8> for ValueType {
             16 => Ok(Self::Array),
             17 => Ok(Self::DynamicArray),
             18 => Ok(Self::Map),
+            19 => Ok(Self::File),
+            20 => Ok(Self::Dir),
             _ => Err(BinForgeError::InvalidData(format!(
                 "Unknown ValueType: {v}"
             ))),
@@ -350,6 +371,8 @@ impl Value {
             Value::Array(_, _) => ValueType::Array,
             Value::DynamicArray(_) => ValueType::DynamicArray,
             Value::Map(_) => ValueType::Map,
+            Value::File(_) => ValueType::File,
+            Value::Dir(_) => ValueType::Dir,
         }
     }
 
@@ -372,7 +395,7 @@ impl Value {
             Value::F32(v) => w.write_all(&v.to_le_bytes())?,
             Value::F64(v) => w.write_all(&v.to_le_bytes())?,
             Value::Str(v) => write_str(w, v, capacity)?,
-            Value::Bytes(bytes) => {
+            Value::Bytes(bytes) | Value::File(bytes) => {
                 write_len(w, bytes.len(), capacity)?;
                 w.write_all(bytes)?;
             }
@@ -404,10 +427,17 @@ impl Value {
                     v.write_to(w, None)?;
                 }
             }
+            Value::Dir(files) => {
+                write_len(w, files.len(), capacity)?;
+                for path in files {
+                    write_str_u16(w, path)?;
+                }
+            }
         }
 
         Ok(())
     }
+
     pub fn read_from<R: Read>(r: &mut R, val_type: ValueType) -> BFResult<Self> {
         #[cfg(debug_assertions)]
         debug!("Read {val_type}");
@@ -491,7 +521,6 @@ impl Value {
                 let value_type = ValueType::try_from(buf_type[0])?;
 
                 let len = read_len(r)?;
-
                 let mut items: Vec<Self> = Vec::with_capacity(len);
 
                 for _ in 0..len {
@@ -501,7 +530,6 @@ impl Value {
             }
             ValueType::DynamicArray => {
                 let len = read_len(r)?;
-
                 let mut items: Vec<Self> = Vec::with_capacity(len);
 
                 for _ in 0..len {
@@ -515,7 +543,6 @@ impl Value {
             }
             ValueType::Map => {
                 let len = read_len(r)?;
-
                 let mut hash_map: HashMap<String, Self> = HashMap::with_capacity(len);
 
                 for _ in 0..len {
@@ -530,6 +557,20 @@ impl Value {
                     hash_map.insert(key, value);
                 }
                 Ok(Self::Map(hash_map))
+            }
+            ValueType::File => {
+                let len = read_len(r)?;
+                let mut bytes = vec![0u8; len];
+                r.read_exact(&mut bytes)?;
+                Ok(Self::File(bytes))
+            }
+            ValueType::Dir => {
+                let len = read_len(r)?;
+                let mut files = Vec::with_capacity(len);
+                for _ in 0..len {
+                    files.push(read_str_u16(r)?);
+                }
+                Ok(Self::Dir(files))
             }
         }
     }

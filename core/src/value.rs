@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::fmt;
+
+use crate::error::{BFResult, BinForgeError};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +25,8 @@ pub enum ValueType {
     Array = 16,
     DynamicArray = 17,
     Map = 18,
+    File = 19,
+    Dir = 20,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,9 +50,9 @@ pub enum Value {
     Array(ValueType, Vec<Value>),
     DynamicArray(Vec<Value>),
     Map(HashMap<String, Value>),
+    File(Vec<u8>),
+    Dir(Vec<String>),
 }
-
-use std::fmt;
 
 impl fmt::Display for ValueType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,10 +69,115 @@ impl fmt::Display for Value {
             Value::Bytes(b) => write!(f, "<Bytes: {} bytes>", b.len()),
             Value::Array(t, items) => write!(f, "<Array<{t}>: {} items>", items.len()),
             Value::DynamicArray(items) => write!(f, "<DynamicArray: {} items>", items.len()),
-            Value::Map(m) => {
-                write!(f, "<Map: {} pair>", m.len())
-            }
+            Value::Map(m) => write!(f, "<Map: {} pairs>", m.len()),
+            Value::File(b) => write!(f, "<File: {} bytes>", b.len()),
+            Value::Dir(files) => write!(f, "<Dir: {} files>", files.len()),
             other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+macro_rules! impl_primitive_value {
+    ($($t:ty => $variant:ident),* $(,)?) => {
+        $(
+            impl From<$t> for Value {
+                fn from(v: $t) -> Self {
+                    Value::$variant(v)
+                }
+            }
+
+            impl TryFrom<Value> for $t {
+                type Error = BinForgeError;
+
+                fn try_from(val: Value) -> BFResult<Self> {
+                    match val {
+                        Value::$variant(v) => Ok(v),
+                        other => Err(BinForgeError::TypeMismatch {
+                            expected: stringify!($variant).to_string(),
+                            actual: other.val_type().to_string(),
+                        }),
+                    }
+                }
+            }
+        )*
+    };
+}
+
+impl_primitive_value!(
+    bool => Bool,
+    i8 => I8, i16 => I16, i32 => I32, i64 => I64, i128 => I128,
+    u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128,
+    f32 => F32, f64 => F64,
+);
+
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Value::Str(v)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Value::Str(v.to_string())
+    }
+}
+
+impl TryFrom<Value> for String {
+    type Error = BinForgeError;
+
+    fn try_from(val: Value) -> BFResult<Self> {
+        match val {
+            Value::Str(s) => Ok(s),
+            other => Err(BinForgeError::TypeMismatch {
+                expected: "Str".to_string(),
+                actual: other.val_type().to_string(),
+            }),
+        }
+    }
+}
+
+impl From<Vec<u8>> for Value {
+    fn from(v: Vec<u8>) -> Self {
+        Value::Bytes(v)
+    }
+}
+
+impl From<&[u8]> for Value {
+    fn from(v: &[u8]) -> Self {
+        Value::Bytes(v.to_vec())
+    }
+}
+
+impl TryFrom<Value> for Vec<u8> {
+    type Error = BinForgeError;
+
+    fn try_from(val: Value) -> BFResult<Self> {
+        match val {
+            Value::Bytes(b) | Value::File(b) => Ok(b),
+            other => Err(BinForgeError::TypeMismatch {
+                expected: "Bytes or File".to_string(),
+                actual: other.val_type().to_string(),
+            }),
+        }
+    }
+}
+
+impl<K: Into<String>, V: Into<Value>> From<HashMap<K, V>> for Value {
+    fn from(map: HashMap<K, V>) -> Self {
+        Value::Map(map.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
+    }
+}
+
+impl TryFrom<Value> for HashMap<String, Value> {
+    type Error = BinForgeError;
+
+    fn try_from(val: Value) -> BFResult<Self> {
+        match val {
+            Value::Map(m) => Ok(m),
+            other => Err(BinForgeError::TypeMismatch {
+                expected: "Map".to_string(),
+                actual: other.val_type().to_string(),
+            }),
         }
     }
 }

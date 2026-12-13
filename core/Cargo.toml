@@ -8,10 +8,10 @@ aes-gcm = { version = "0.11.1", features = ["getrandom"] }
 log = { version = "0.4.35", features = ["release_max_level_off"] }
 memmap2 = "0.9.12"
 rayon = "1.12.0"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
-walkdir = "2.5.1"
+walkdir = "3.1.1"
 zstd = "0.14.5"
 
 [dev-dependencies]
-env_logger = "0.11.12"
+env_logger = "0.11.13"

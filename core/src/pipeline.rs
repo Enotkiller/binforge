@@ -1,11 +1,12 @@
-#![allow(unused)]
 use aes_gcm::{
     Aes256Gcm,
-    aead::{self, Aead, Generate, KeyInit, Nonce},
+    aead::{Aead, Generate, KeyInit, Nonce},
 };
+use log::debug;
 use sha2::{Digest, Sha256};
 
-use crate::prelude::*;
+use crate::error::{BFResult, BinForgeError};
+use crate::types::{EntryOptions, OptionsMask};
 
 pub fn pack_entry(
     raw: &[u8],
@@ -45,6 +46,7 @@ pub fn pack_entry(
     mask.stored_size = Some(stored_len);
 
     mask.capacity = opts.capacity;
+    mask.parent = opts.parent.clone();
 
     debug!("Pack Entry: in {opts}, out {mask}");
 

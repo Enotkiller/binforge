@@ -1,5 +1,7 @@
-use crate::value::ValueType;
 use std::collections::HashMap;
+use std::fmt;
+
+use crate::value::{Value, ValueType};
 
 pub const MAGIC: &[u8; 4] = b"BFRG";
 pub const VERSION: u16 = 1;
@@ -19,11 +21,11 @@ pub mod options_mask {
     pub const CAPACITY: u8 = 1 << 2;
     pub const NONCE: u8 = 1 << 3;
     pub const SHA256: u8 = 1 << 4;
+    pub const PARENT: u8 = 1 << 5;
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadFlags {
-    // u16
     pub struct_mode: bool,
     pub global_compress: bool,
     pub global_encrypt: bool,
@@ -42,12 +44,12 @@ pub struct Head {
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct OptionsMask {
-    // u8
-    pub raw_size: Option<u64>,    // Размер до сжатия
-    pub stored_size: Option<u64>, // Текущий занятый размер на диске
-    pub capacity: Option<u64>,    // Полный зарезервированный слот в куче (для in-place апдейтов)
-    pub nonce: Option<[u8; 12]>,  // Точечное шифрование
-    pub sha256: Option<[u8; 32]>, // Точечный хеш
+    pub raw_size: Option<u64>,
+    pub stored_size: Option<u64>,
+    pub capacity: Option<u64>,
+    pub nonce: Option<[u8; 12]>,
+    pub sha256: Option<[u8; 32]>,
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,12 +66,14 @@ pub struct Table {
     pub records: HashMap<String, Record>,
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct EntryOptions {
     pub compress: bool,
     pub encrypt: bool,
     pub hash: bool,
     pub capacity: Option<u64>,
+    pub append_only: bool,
+    pub parent: Option<String>,
 }
 
 impl EntryOptions {
@@ -96,9 +100,76 @@ impl EntryOptions {
         self.capacity = Some(cap);
         self
     }
+
+    pub fn append_only(mut self) -> Self {
+        self.append_only = true;
+        self
+    }
+
+    pub fn with_parent(mut self, parent: impl Into<String>) -> Self {
+        self.parent = Some(parent.into());
+        self
+    }
 }
 
-use std::fmt;
+/// Обёртка для пакетной записи словарей, где у части элементов свои опции,
+/// а у остальных — дефолтные. В Python/UniFFI пробрасывается как `Record(val).capacity(128).hash()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub value: Value,
+    pub options: Option<EntryOptions>,
+}
+
+impl Entry {
+    pub fn new<V: Into<Value>>(val: V) -> Self {
+        Self {
+            value: val.into(),
+            options: Some(EntryOptions::default()),
+        }
+    }
+
+    pub fn compress(mut self) -> Self {
+        self.options
+            .get_or_insert_with(EntryOptions::default)
+            .compress = true;
+        self
+    }
+
+    pub fn encrypt(mut self) -> Self {
+        self.options
+            .get_or_insert_with(EntryOptions::default)
+            .encrypt = true;
+        self
+    }
+
+    pub fn hash(mut self) -> Self {
+        self.options.get_or_insert_with(EntryOptions::default).hash = true;
+        self
+    }
+
+    pub fn capacity(mut self, cap: u64) -> Self {
+        self.options
+            .get_or_insert_with(EntryOptions::default)
+            .capacity = Some(cap);
+        self
+    }
+
+    pub fn append_only(mut self) -> Self {
+        self.options
+            .get_or_insert_with(EntryOptions::default)
+            .append_only = true;
+        self
+    }
+}
+
+impl<V: Into<Value>> From<V> for Entry {
+    fn from(val: V) -> Self {
+        Self {
+            value: val.into(),
+            options: None, // None = унаследует default_opts из set_many
+        }
+    }
+}
 
 struct Hex<'a>(&'a [u8]);
 
@@ -115,12 +186,13 @@ impl fmt::Display for OptionsMask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "<OptionsMask: raw_size {}, stored_size {}, capacity {}, nonce {}, sha256 {}>",
+            "<OptionsMask: raw_size {}, stored_size {}, capacity {}, nonce {}, sha256 {}, parent {:?}>",
             self.raw_size.unwrap_or(0),
             self.stored_size.unwrap_or(0),
             self.capacity.unwrap_or(0),
             Hex(&self.nonce.unwrap_or([0u8; 12])),
             Hex(&self.sha256.unwrap_or([0u8; 32])),
+            self.parent,
         )
     }
 }
@@ -129,11 +201,13 @@ impl fmt::Display for EntryOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "<EntryOptions: compress {}, encrypt {}, hash {}, capacity {}>",
+            "<EntryOptions: compress {}, encrypt {}, hash {}, capacity {}, append_only {}, parent {:?}>",
             self.compress,
             self.encrypt,
             self.hash,
-            self.capacity.unwrap_or(0)
+            self.capacity.unwrap_or(0),
+            self.append_only,
+            self.parent,
         )
     }
 }
