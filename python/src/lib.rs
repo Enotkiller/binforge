@@ -7,7 +7,11 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use binforge::{BinForge as CoreBinForge, BinForgeError, Entry, EntryOptions, HeadFlags, Value};
+use binforge::pipeline::unpack_entry;
+use binforge::{
+    BinForge as CoreBinForge, BinForgeError, Entry, EntryOptions, FieldIndexWidth, HeadFlags,
+    OptionsMask, StructSchema, Value, ValueType,
+};
 
 fn to_py_err(err: BinForgeError) -> PyErr {
     match err {
@@ -34,6 +38,269 @@ fn parse_cipher_key(key: Option<&[u8]>) -> PyResult<Option<[u8; 32]>> {
             Ok(Some(arr))
         }
     }
+}
+
+/// Zero-allocation byte slice reader for direct single-pass decoding into Python objects.
+struct SliceReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceReader<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn read_bytes(&mut self, n: usize) -> PyResult<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| PyValueError::new_err("Buffer offset overflow"))?;
+        if end > self.buf.len() {
+            return Err(PyValueError::new_err(
+                "Unexpected EOF while decoding record",
+            ));
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> PyResult<u8> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    #[inline]
+    fn read_u16(&mut self) -> PyResult<u16> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> PyResult<u32> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> PyResult<u64> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    #[inline]
+    fn read_u128(&mut self) -> PyResult<u128> {
+        let b = self.read_bytes(16)?;
+        Ok(u128::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    #[inline]
+    fn read_len(&mut self) -> PyResult<usize> {
+        match self.read_u8()? {
+            8 => Ok(self.read_u8()? as usize),
+            16 => Ok(self.read_u16()? as usize),
+            32 => Ok(self.read_u32()? as usize),
+            64 => usize::try_from(self.read_u64()?)
+                .map_err(|_| PyValueError::new_err("Length exceeds usize")),
+            128 => usize::try_from(self.read_u128()?)
+                .map_err(|_| PyValueError::new_err("Length exceeds usize")),
+            bits => Err(PyValueError::new_err(format!(
+                "Invalid length bit-width: {bits}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn read_field_index(&mut self, width: FieldIndexWidth) -> PyResult<usize> {
+        match width {
+            FieldIndexWidth::U8 => Ok(self.read_u8()? as usize),
+            FieldIndexWidth::U16 => Ok(self.read_u16()? as usize),
+            FieldIndexWidth::U32 => Ok(self.read_u32()? as usize),
+            FieldIndexWidth::U64 => usize::try_from(self.read_u64()?)
+                .map_err(|_| PyValueError::new_err("Field index exceeds usize")),
+        }
+    }
+
+    #[inline]
+    fn read_str_slice(&mut self) -> PyResult<&'a str> {
+        let len = self.read_len()?;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[inline]
+    fn read_str_u16_slice(&mut self) -> PyResult<&'a str> {
+        let len = self.read_u16()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
+
+/// Directly decodes a binary BinForge payload into a Python object in a single pass.
+fn decode_slice_to_py<'py>(
+    py: Python<'py>,
+    r: &mut SliceReader<'_>,
+    val_type: ValueType,
+    schemas: &HashMap<u16, StructSchema>,
+    interned_fields: &HashMap<u16, Vec<Bound<'py, PyString>>>,
+    cipher_key: Option<&[u8; 32]>,
+) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match val_type {
+        ValueType::Null => py.None().into_bound(py),
+        ValueType::Bool => (r.read_u8()? != 0).into_pyobject(py)?.to_owned().into_any(),
+        ValueType::I8 => (r.read_u8()? as i8).into_pyobject(py)?.into_any(),
+        ValueType::I16 => (r.read_u16()? as i16).into_pyobject(py)?.into_any(),
+        ValueType::I32 => (r.read_u32()? as i32).into_pyobject(py)?.into_any(),
+        ValueType::I64 => (r.read_u64()? as i64).into_pyobject(py)?.into_any(),
+        ValueType::I128 => (r.read_u128()? as i128).into_pyobject(py)?.into_any(),
+        ValueType::U8 => r.read_u8()?.into_pyobject(py)?.into_any(),
+        ValueType::U16 => r.read_u16()?.into_pyobject(py)?.into_any(),
+        ValueType::U32 => r.read_u32()?.into_pyobject(py)?.into_any(),
+        ValueType::U64 => r.read_u64()?.into_pyobject(py)?.into_any(),
+        ValueType::U128 => r.read_u128()?.into_pyobject(py)?.into_any(),
+        ValueType::F32 => f32::from_bits(r.read_u32()?).into_pyobject(py)?.into_any(),
+        ValueType::F64 => f64::from_bits(r.read_u64()?).into_pyobject(py)?.into_any(),
+        ValueType::Str => PyString::new(py, r.read_str_slice()?).into_any(),
+        ValueType::Bytes | ValueType::File => {
+            let len = r.read_len()?;
+            let bytes = r.read_bytes(len)?;
+            PyBytes::new(py, bytes).into_any()
+        }
+        ValueType::Array => {
+            let elem_type = ValueType::try_from(r.read_u8()?).map_err(to_py_err)?;
+            let len = r.read_len()?;
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(decode_slice_to_py(
+                    py,
+                    r,
+                    elem_type,
+                    schemas,
+                    interned_fields,
+                    cipher_key,
+                )?);
+            }
+            PyList::new(py, items)?.into_any()
+        }
+        ValueType::DynamicArray => {
+            let len = r.read_len()?;
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                let elem_type = ValueType::try_from(r.read_u8()?).map_err(to_py_err)?;
+                items.push(decode_slice_to_py(
+                    py,
+                    r,
+                    elem_type,
+                    schemas,
+                    interned_fields,
+                    cipher_key,
+                )?);
+            }
+            PyList::new(py, items)?.into_any()
+        }
+        ValueType::Map => {
+            let len = r.read_len()?;
+            let dict = PyDict::new(py);
+            for _ in 0..len {
+                let key_str = r.read_str_u16_slice()?;
+                let elem_type = ValueType::try_from(r.read_u8()?).map_err(to_py_err)?;
+                let val_obj =
+                    decode_slice_to_py(py, r, elem_type, schemas, interned_fields, cipher_key)?;
+                dict.set_item(PyString::intern(py, key_str), val_obj)?;
+            }
+            dict.into_any()
+        }
+        ValueType::Dir => {
+            let len = r.read_len()?;
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(PyString::new(py, r.read_str_u16_slice()?).into_any());
+            }
+            PyList::new(py, items)?.into_any()
+        }
+        ValueType::Struct => {
+            let struct_id = r.read_u16()?;
+            let width_byte = r.read_u8()?;
+            let index_width = FieldIndexWidth::from_byte(width_byte).ok_or_else(|| {
+                PyValueError::new_err(format!("Invalid struct field index width: {width_byte}"))
+            })?;
+            let count = r.read_field_index(index_width)?;
+
+            let schema = schemas.get(&struct_id).ok_or_else(|| {
+                PyValueError::new_err(format!("Unknown struct schema id: {struct_id}"))
+            })?;
+            let cached_names = interned_fields.get(&struct_id);
+
+            let dict = PyDict::new(py);
+            for _ in 0..count {
+                let field_idx = r.read_field_index(index_width)?;
+                let type_byte = r.read_u8()?;
+                let has_mask = (type_byte & 0x80) != 0;
+                let field_type = ValueType::try_from(type_byte & 0x7F).map_err(to_py_err)?;
+
+                let val_obj = if !has_mask {
+                    decode_slice_to_py(py, r, field_type, schemas, interned_fields, cipher_key)?
+                } else {
+                    let mut cursor = &r.buf[r.pos..];
+                    let before_len = cursor.len();
+                    let mask = OptionsMask::read_from(&mut cursor).map_err(to_py_err)?;
+                    let header_consumed = before_len - cursor.len();
+                    r.read_bytes(header_consumed)?;
+
+                    let stored_size = mask.stored_size.ok_or_else(|| {
+                        PyValueError::new_err("Missing stored_size in struct field")
+                    })? as usize;
+                    let slot = (stored_size as u64).max(mask.capacity.unwrap_or(0)) as usize;
+                    let slot_bytes = r.read_bytes(slot)?;
+                    let unpacked = unpack_entry(&slot_bytes[..stored_size], mask, cipher_key)
+                        .map_err(to_py_err)?;
+                    let mut inner_reader = SliceReader::new(&unpacked);
+                    decode_slice_to_py(
+                        py,
+                        &mut inner_reader,
+                        field_type,
+                        schemas,
+                        interned_fields,
+                        cipher_key,
+                    )?
+                };
+
+                if let Some(names) = cached_names
+                    && let Some(py_key) = names.get(field_idx)
+                {
+                    dict.set_item(py_key, val_obj)?;
+                } else {
+                    let fname = schema.fields.get(field_idx).ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "Struct '{}' field index {field_idx} out of bounds",
+                            schema.name
+                        ))
+                    })?;
+                    dict.set_item(PyString::intern(py, fname), val_obj)?;
+                }
+            }
+            dict.into_any()
+        }
+    })
+}
+
+fn build_interned_fields<'py>(
+    py: Python<'py>,
+    schemas: &HashMap<u16, StructSchema>,
+) -> HashMap<u16, Vec<Bound<'py, PyString>>> {
+    let mut out = HashMap::with_capacity(schemas.len());
+    for (id, schema) in schemas {
+        let names = schema
+            .fields
+            .iter()
+            .map(|f| PyString::intern(py, f))
+            .collect();
+        out.insert(*id, names);
+    }
+    out
 }
 
 fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -195,7 +462,7 @@ fn value_to_py<'py>(py: Python<'py>, val: Value) -> PyResult<Bound<'py, PyAny>> 
             dict.into_any()
         }
         Value::Dir(files) => PyList::new(py, files)?.into_any(),
-        Value::Struct(_, fields) => PyList::new(
+        Value::Struct(_, _, fields) => PyList::new(
             py,
             fields
                 .into_iter()
@@ -351,14 +618,14 @@ impl PyBinForge {
         })
     }
 
-    /// Регистрирует схему структуры по имени и списку полей или по @dataclass классу.
-    /// Можно передать `field_opts={"secret": Record().encrypt().hash()}` для опций отдельных полей.
-    #[pyo3(signature = (schema_or_cls, fields = None, field_opts = None))]
+    /// Registers a struct schema by name + field list or by `@dataclass` / annotated class.
+    #[pyo3(signature = (schema_or_cls, fields = None, field_opts = None, field_capacity = None))]
     fn register_struct(
         &mut self,
         schema_or_cls: &Bound<'_, PyAny>,
         fields: Option<Vec<String>>,
         field_opts: Option<&Bound<'_, PyDict>>,
+        field_capacity: Option<u64>,
     ) -> PyResult<u16> {
         let mut opts_map: HashMap<String, EntryOptions> = HashMap::new();
         if let Some(dict) = field_opts {
@@ -403,11 +670,10 @@ impl PyBinForge {
             .collect();
 
         self.rw()?
-            .register_struct_with_options(&name, paired)
+            .register_struct_full(&name, paired, field_capacity)
             .map_err(to_py_err)
     }
 
-    /// Явно записывает структуру с возможностью задать опции и на поля (через Record(val)), и на саму структуру (opts).
     #[pyo3(signature = (key, struct_name, fields, opts = None))]
     fn set_struct(
         &mut self,
@@ -568,12 +834,104 @@ impl PyBinForge {
     }
 
     fn get<'py>(&mut self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        let val = match &mut self.engine {
-            Engine::ReadWrite(bf) => bf.get_value(key).map_err(to_py_err)?,
-            Engine::ReadOnlyMmap(bf) => bf.get_value(key).map_err(to_py_err)?,
-            Engine::Closed => return Err(PyRuntimeError::new_err("Archive is already closed")),
-        };
-        value_to_py(py, val)
+        match &mut self.engine {
+            Engine::ReadOnlyMmap(bf) => {
+                let (val_type, raw_cow) = bf.unpack_one_raw(key).map_err(to_py_err)?;
+                let schemas = bf.schemas();
+                let interned = build_interned_fields(py, schemas);
+                let mut reader = SliceReader::new(&raw_cow);
+                decode_slice_to_py(
+                    py,
+                    &mut reader,
+                    val_type,
+                    schemas,
+                    &interned,
+                    bf.cipher_key(),
+                )
+            }
+            Engine::ReadWrite(bf) => {
+                let val = bf.get_value(key).map_err(to_py_err)?;
+                value_to_py(py, val)
+            }
+            Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
+        }
+    }
+
+    /// Reads all records in a single zero-copy pass directly into Python objects
+    /// (with parallel decompression/decryption via `rayon` in `open_mmap` mode).
+    fn get_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        match &mut self.engine {
+            Engine::ReadOnlyMmap(bf) => {
+                let raw_entries = bf.unpack_all_raw().map_err(to_py_err)?;
+                let schemas = bf.schemas();
+                let interned = build_interned_fields(py, schemas);
+                let cipher_key = bf.cipher_key();
+
+                let dict = PyDict::new(py);
+                for (key, val_type, raw_cow) in raw_entries {
+                    let mut reader = SliceReader::new(&raw_cow);
+                    let val_obj = decode_slice_to_py(
+                        py,
+                        &mut reader,
+                        val_type,
+                        schemas,
+                        &interned,
+                        cipher_key,
+                    )?;
+                    dict.set_item(PyString::new(py, key), val_obj)?;
+                }
+                Ok(dict)
+            }
+            Engine::ReadWrite(bf) => {
+                let all_map = bf.get_all_seq().map_err(to_py_err)?;
+                let dict = PyDict::new(py);
+                for (k, v) in all_map {
+                    dict.set_item(k, value_to_py(py, v)?)?;
+                }
+                Ok(dict)
+            }
+            Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
+        }
+    }
+
+    /// Reads a list of keys in a single zero-copy pass directly into Python objects.
+    fn get_many<'py>(
+        &mut self,
+        py: Python<'py>,
+        keys: Vec<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        match &mut self.engine {
+            Engine::ReadOnlyMmap(bf) => {
+                let raw_entries = bf.unpack_many_raw(&keys).map_err(to_py_err)?;
+                let schemas = bf.schemas();
+                let interned = build_interned_fields(py, schemas);
+                let cipher_key = bf.cipher_key();
+
+                let dict = PyDict::new(py);
+                for (key, val_type, raw_cow) in raw_entries {
+                    let mut reader = SliceReader::new(&raw_cow);
+                    let val_obj = decode_slice_to_py(
+                        py,
+                        &mut reader,
+                        val_type,
+                        schemas,
+                        &interned,
+                        cipher_key,
+                    )?;
+                    dict.set_item(PyString::new(py, key), val_obj)?;
+                }
+                Ok(dict)
+            }
+            Engine::ReadWrite(bf) => {
+                let dict = PyDict::new(py);
+                for k in keys {
+                    let v = bf.get_value(&k).map_err(to_py_err)?;
+                    dict.set_item(k, value_to_py(py, v)?)?;
+                }
+                Ok(dict)
+            }
+            Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
+        }
     }
 
     fn verify(&mut self, key: &str) -> PyResult<bool> {
