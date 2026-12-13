@@ -1,6 +1,9 @@
 [package]
 name = "binforge"
-version = "0.1.0"
+description = "Binary database engine in Rust with schema-based struct mode, compression, encryption, and zero-copy mmap reads."
+license = "MIT"
+readme = "../README.md"
+version = "0.1.0-alpha.1"
 edition = "2024"
 
 [dependencies]
