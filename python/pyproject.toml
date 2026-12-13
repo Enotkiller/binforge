@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "binforge"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.3"
 description = "Python bindings for BinForge — a fast binary database with Struct Mode, compression, encryption, and mmap."
 license = "MIT"
 readme = "../README.md"
