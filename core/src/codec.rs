@@ -1,9 +1,10 @@
 #[cfg(debug_assertions)]
 use log::debug;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 
 use crate::error::{BFResult, BinForgeError};
+use crate::pipeline::{compute_hash, pack_global_payload, unpack_global_payload};
 use crate::types::{
     BASE_HEADER_SIZE, EntryOptions, FieldIndexWidth, Head, HeadFlags, MAGIC, OptionsMask, Record,
     StructSchema, Table, VERSION, head_flags, options_mask,
@@ -373,34 +374,114 @@ impl StructSchema {
 }
 
 impl Table {
+    /// Serializes schemas + records deterministically (used when computing/verifying global hash).
+    pub fn serialize_body(&self, struct_mode: bool) -> BFResult<Vec<u8>> {
+        let mut body = Vec::new();
+        if struct_mode {
+            let schema_count = u16::try_from(self.schemas.len())
+                .map_err(|_| BinForgeError::InvalidData("Too many struct schemas".into()))?;
+            body.write_all(&schema_count.to_le_bytes())?;
+            let mut schema_ids: Vec<u16> = self.schemas.keys().copied().collect();
+            schema_ids.sort_unstable();
+            for id in schema_ids {
+                if let Some(schema) = self.schemas.get(&id) {
+                    schema.write_to(&mut body)?;
+                }
+            }
+        }
+
+        write_len(&mut body, self.records.len(), None)?;
+        let mut keys: Vec<&String> = self.records.keys().collect();
+        keys.sort_unstable();
+        for key in keys {
+            if let Some(record) = self.records.get(key) {
+                record.write_to(&mut body)?;
+            }
+        }
+        Ok(body)
+    }
+
+    pub fn deserialize_body(
+        body: &[u8],
+        struct_mode: bool,
+    ) -> BFResult<(HashMap<u16, StructSchema>, HashMap<String, Record>)> {
+        let mut cursor = Cursor::new(body);
+        let mut schemas = HashMap::new();
+        if struct_mode {
+            let mut buf2 = [0u8; 2];
+            cursor.read_exact(&mut buf2)?;
+            let schema_count = u16::from_le_bytes(buf2) as usize;
+            schemas.reserve(schema_count);
+            for _ in 0..schema_count {
+                let schema = StructSchema::read_from(&mut cursor)?;
+                schemas.insert(schema.id, schema);
+            }
+        }
+
+        let len = read_len(&mut cursor)?;
+        let mut records = HashMap::with_capacity(len);
+        for _ in 0..len {
+            let record = Record::read_from(&mut cursor)?;
+            records.insert(record.key.clone(), record);
+        }
+
+        Ok((schemas, records))
+    }
+
     pub fn write_to<W: Write>(
         &self,
         w: &mut W,
         has_global_hash: bool,
         struct_mode: bool,
     ) -> BFResult<()> {
+        self.write_with_global_ops(w, has_global_hash, struct_mode, false, false, None, None)
+    }
+
+    /// Writes the table using the already-computed `self.global_hash` (if `has_global_hash` is true)
+    /// without recomputing it on every intermediate `flush()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_with_global_ops<W: Write>(
+        &self,
+        w: &mut W,
+        has_global_hash: bool,
+        struct_mode: bool,
+        global_compress: bool,
+        global_encrypt: bool,
+        global_nonce: Option<&[u8; 12]>,
+        cipher_key: Option<&[u8; 32]>,
+    ) -> BFResult<()> {
+        let mut body = Vec::new();
+        if struct_mode {
+            let schema_count = u16::try_from(self.schemas.len())
+                .map_err(|_| BinForgeError::InvalidData("Too many struct schemas".into()))?;
+            body.write_all(&schema_count.to_le_bytes())?;
+            for schema in self.schemas.values() {
+                schema.write_to(&mut body)?;
+            }
+        }
+
+        write_len(&mut body, self.records.len(), None)?;
+        for record in self.records.values() {
+            record.write_to(&mut body)?;
+        }
+
         if has_global_hash {
             let hash = self.global_hash.as_ref().ok_or_else(|| {
                 BinForgeError::InvalidData(
-                    "Flag has_global_hash is set, but hash is missing".into(),
+                    "Flag has_global_hash is set, but global_hash is not computed (call update_global_hash() or seal())".into(),
                 )
             })?;
             w.write_all(hash)?;
         }
 
-        if struct_mode {
-            let schema_count = u16::try_from(self.schemas.len())
-                .map_err(|_| BinForgeError::InvalidData("Too many struct schemas".into()))?;
-            w.write_all(&schema_count.to_le_bytes())?;
-            for schema in self.schemas.values() {
-                schema.write_to(w)?;
-            }
-        }
-
-        write_len(w, self.records.len(), None)?;
-        for record in self.records.values() {
-            record.write_to(w)?;
-        }
+        let out = pack_global_payload(
+            &body,
+            global_compress,
+            global_encrypt,
+            global_nonce,
+            cipher_key,
+        )?;
+        w.write_all(&out)?;
         Ok(())
     }
 
@@ -408,6 +489,19 @@ impl Table {
         r: &mut R,
         has_global_hash: bool,
         struct_mode: bool,
+    ) -> BFResult<Self> {
+        Self::read_with_global_ops(r, has_global_hash, struct_mode, false, false, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_with_global_ops<R: Read>(
+        r: &mut R,
+        has_global_hash: bool,
+        struct_mode: bool,
+        global_compress: bool,
+        global_encrypt: bool,
+        global_nonce: Option<&[u8; 12]>,
+        cipher_key: Option<&[u8; 32]>,
     ) -> BFResult<Self> {
         let global_hash = if has_global_hash {
             let mut hash = [0u8; 32];
@@ -417,30 +511,35 @@ impl Table {
             None
         };
 
-        let mut schemas = HashMap::new();
-        if struct_mode {
-            let mut buf2 = [0u8; 2];
-            r.read_exact(&mut buf2)?;
-            let schema_count = u16::from_le_bytes(buf2) as usize;
-            schemas.reserve(schema_count);
-            for _ in 0..schema_count {
-                let schema = StructSchema::read_from(r)?;
-                schemas.insert(schema.id, schema);
-            }
-        }
+        let mut encoded_body = Vec::new();
+        r.read_to_end(&mut encoded_body)?;
 
-        let len = read_len(r)?;
-        let mut records = HashMap::with_capacity(len);
-        for _ in 0..len {
-            let record = Record::read_from(r)?;
-            records.insert(record.key.clone(), record);
-        }
+        let body = unpack_global_payload(
+            &encoded_body,
+            global_compress,
+            global_encrypt,
+            global_nonce,
+            cipher_key,
+        )?;
 
-        Ok(Self {
+        let (schemas, records) = Self::deserialize_body(&body, struct_mode)?;
+        let table = Self {
             global_hash,
             schemas,
             records,
-        })
+        };
+
+        if let Some(expected_hash) = global_hash {
+            let canonical = table.serialize_body(struct_mode)?;
+            let actual_hash = compute_hash(&canonical);
+            if actual_hash != expected_hash {
+                return Err(BinForgeError::InvalidData(
+                    "Global hash mismatch in archive table".into(),
+                ));
+            }
+        }
+
+        Ok(table)
     }
 }
 
@@ -572,11 +671,9 @@ impl Value {
                 for pf in fields {
                     write_field_index(w, pf.field_index, *index_width)?;
                     if let Some(inline_val) = &pf.inline_value {
-                        // Bit 7 = 0 => inline raw value without per-field OptionsMask overhead
                         w.write_all(&[pf.val_type as u8])?;
                         inline_val.write_to(w, None)?;
                     } else {
-                        // Bit 7 = 1 => per-field OptionsMask + packed payload + slot padding
                         w.write_all(&[(pf.val_type as u8) | 0x80])?;
                         pf.mask.write_to(w)?;
                         let slot = (pf.data.len() as u64).max(pf.mask.capacity.unwrap_or(0));

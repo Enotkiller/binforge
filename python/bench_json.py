@@ -1,10 +1,11 @@
+import argparse
 import json
-import os
 import random
+import statistics
 import string
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 from binforge import BinForge, Record
@@ -26,220 +27,355 @@ class WorldState:
     players_online: int
 
 
-def generate_dataset(n: int = 5000) -> tuple[dict[str, object], dict[str, object]]:
+def generate_dataset(n: int) -> tuple[dict[str, Player], WorldState]:
     rng = random.Random(42)
-    struct_data: dict[str, object] = {}
-    json_data: dict[str, object] = {}
+    alphabet = string.ascii_letters
+    players: dict[str, Player] = {}
 
     for i in range(n):
-        p = Player(
-            id=i,
-            name="".join(rng.choices(string.ascii_letters, k=16)),
+        players[f"player_{i}"] = Player(
+            id=i % 65535,
+            name="".join(rng.choices(alphabet, k=16)),
             hp=rng.randint(10, 1000),
             pos=[rng.uniform(-500.0, 500.0), rng.uniform(-500.0, 500.0)],
             inventory=[rng.randint(1, 500) for _ in range(8)],
         )
-        struct_data[f"player_{i}"] = p
-        json_data[f"player_{i}"] = asdict(p)
 
-    ws = WorldState(tick=0, weather="clear", players_online=n)
-    struct_data["world_state"] = Record(ws).capacity(256)
-    json_data["world_state"] = asdict(ws)
-
-    return struct_data, json_data
-
-
-def fmt_ms(sec: float) -> str:
-    return f"{sec * 1000:8.2f} ms"
+    world = WorldState(
+        tick=0,
+        weather="clear",
+        players_online=min(n, 65535),
+    )
+    return players, world
 
 
-def run_benchmark(num_records: int = 5000, num_edits: int = 100) -> None:
-    print(f"Preparing dataset: {num_records} Player structs + WorldState...")
-    struct_dataset, json_dataset = generate_dataset(num_records)
+def player_to_dict(p: Player, compact: bool) -> dict:
+    if compact:
+        return {
+            "id": Record.u16(p.id),
+            "name": p.name,
+            "hp": Record.u16(p.hp),
+            "pos": p.pos,
+            "inventory": [Record.u16(x) for x in p.inventory],
+        }
+    return {
+        "id": p.id,
+        "name": p.name,
+        "hp": p.hp,
+        "pos": p.pos,
+        "inventory": p.inventory,
+    }
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        json_file = tmp_path / "data.json"
-        bf_map_file = tmp_path / "data_map.bfrg"
-        bf_map_compact_file = tmp_path / "data_map_compact.bfrg"
-        bf_map_zstd_file = tmp_path / "data_map_zstd.bfrg"
-        bf_struct_file = tmp_path / "data_struct.bfrg"
-        bf_struct_typed_file = tmp_path / "data_struct_typed.bfrg"
-        bf_struct_zstd_file = tmp_path / "data_struct_zstd.bfrg"
 
-        # ------------------------------------------------------------------
-        # 1. Full write from scratch
-        # ------------------------------------------------------------------
+def world_to_dict(w: WorldState, compact: bool) -> dict:
+    if compact:
+        return {
+            "tick": Record.u8(w.tick),
+            "weather": w.weather,
+            "players_online": Record.u16(w.players_online),
+        }
+    return {
+        "tick": w.tick,
+        "weather": w.weather,
+        "players_online": w.players_online,
+    }
+
+
+def player_to_json_obj(p: Player) -> dict:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "hp": p.hp,
+        "pos": p.pos,
+        "inventory": p.inventory,
+    }
+
+
+def world_to_json_obj(w: WorldState) -> dict:
+    return {
+        "tick": w.tick,
+        "weather": w.weather,
+        "players_online": w.players_online,
+    }
+
+
+def measure_median_ms(fn, repeats: int = 3, warmup: int = 1) -> float:
+    for _ in range(warmup):
+        fn()
+    samples = []
+    for _ in range(repeats):
         t0 = time.perf_counter()
-        with open(json_file, "w", encoding="utf-8") as f:
-            json.dump(json_dataset, f)
-        t_json_write = time.perf_counter() - t0
+        fn()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.median(samples)
 
-        # Map Mode (schemaless, default i64)
-        t0 = time.perf_counter()
-        with BinForge.create(str(bf_map_file)) as db:
-            db.set_many(struct_dataset)
-        t_bf_map_write = time.perf_counter() - t0
 
-        # Map Mode + compact_ints=True (auto u8/u16/u32)
-        t0 = time.perf_counter()
-        with BinForge.create(str(bf_map_compact_file), compact_ints=True) as db:
-            db.set_many(struct_dataset)
-        t_bf_map_compact_write = time.perf_counter() - t0
+def kb(path: Path) -> float:
+    return path.stat().st_size / 1024.0 if path.exists() else 0.0
 
-        # Map Mode + Zstd
-        t0 = time.perf_counter()
-        with BinForge.create(str(bf_map_zstd_file), compact_ints=True) as db:
-            db.set_many(struct_dataset, default_opts=Record().compress())
-        t_bf_map_zstd_write = time.perf_counter() - t0
 
-        # Struct Mode (schema-based numeric indices, default i64)
-        t0 = time.perf_counter()
-        with BinForge.create(str(bf_struct_file), struct_mode=True) as db:
-            db.register_struct(Player, field_capacity=255)
-            db.register_struct(WorldState, field_capacity=255)
-            db.set_many(struct_dataset)
-        t_bf_struct_write = time.perf_counter() - t0
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--records", type=int, default=5000)
+    parser.add_argument("--edits", type=int, default=100)
+    parser.add_argument("--repeats", type=int, default=3)
+    args = parser.parse_args()
 
-        # Struct Mode + Typed fields (Record.u16 / u32) + custom_magic
-        t0 = time.perf_counter()
-        with BinForge.create(
-            str(bf_struct_typed_file),
-            struct_mode=True,
-            custom_magic=b"BNCH",
-        ) as db:
-            db.register_struct(
-                Player,
-                field_opts={
-                    "id": Record.u16(),
-                    "hp": Record.u16(),
-                },
-                field_capacity=255,
-            )
-            db.register_struct(
-                WorldState,
-                field_opts={
-                    "tick": Record.u32(),
-                    "players_online": Record.u16(),
-                },
-                field_capacity=255,
-            )
-            db.set_many(struct_dataset)
-        t_bf_struct_typed_write = time.perf_counter() - t0
+    n = args.records
+    num_edits = args.edits
+    repeats = args.repeats
 
-        # Struct Mode + Typed fields + Zstd
-        t0 = time.perf_counter()
-        with BinForge.create(str(bf_struct_zstd_file), struct_mode=True) as db:
-            db.register_struct(
-                Player,
-                field_opts={
-                    "id": Record.u16(),
-                    "hp": Record.u16(),
-                },
-                field_capacity=255,
-            )
-            db.register_struct(
-                WorldState,
-                field_opts={
-                    "tick": Record.u32(),
-                    "players_online": Record.u16(),
-                },
-                field_capacity=255,
-            )
-            db.set_many(struct_dataset, default_opts=Record().compress())
-        t_bf_struct_zstd_write = time.perf_counter() - t0
+    print(
+        f"Preparing dataset: {n} Player structs + WorldState (median of {repeats} runs, warmup=1)..."
+    )
 
-        # ------------------------------------------------------------------
-        # 2. In-place updates (100 updates + flush)
-        # ------------------------------------------------------------------
-        t0 = time.perf_counter()
-        for tick in range(1, num_edits + 1):
-            with open(json_file, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            loaded["world_state"]["tick"] = tick
-            with open(json_file, "w", encoding="utf-8") as f:
-                json.dump(loaded, f)
-        t_json_edit = time.perf_counter() - t0
+    players, world = generate_dataset(n)
+    sample_key = f"player_{n // 2}"
 
-        # Map Mode
-        t0 = time.perf_counter()
-        with BinForge.open(str(bf_map_file)) as db:
-            for tick in range(1, num_edits + 1):
-                db["world_state"] = WorldState(
-                    tick=tick, weather="rain", players_online=num_records
+    json_payload = {k: player_to_json_obj(v) for k, v in players.items()}
+    json_payload["world_state"] = world_to_json_obj(world)
+
+    map_raw_entries = {k: player_to_dict(v, False) for k, v in players.items()}
+    map_raw_entries["world_state"] = world_to_dict(world, False)
+
+    map_cmp_entries = {k: player_to_dict(v, True) for k, v in players.items()}
+    map_cmp_entries["world_state"] = world_to_dict(world, True)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+        json_path = base / "data.json"
+        map_path = base / "map.bfrg"
+        map_cmp_path = base / "map_cmp.bfrg"
+        map_glob_path = base / "map_glob.bfrg"
+        struct_path = base / "struct.bfrg"
+        struct_typ_path = base / "struct_typ.bfrg"
+        struct_glob_path = base / "struct_glob.bfrg"
+
+        # 1. Full write
+        t_json_write = measure_median_ms(
+            lambda: json_path.write_text(json.dumps(json_payload), encoding="utf-8"),
+            repeats=repeats,
+        )
+
+        def write_map_default():
+            with BinForge.create(str(map_path)) as db:
+                db.set_many(map_raw_entries)
+
+        def write_map_compact():
+            with BinForge.create(str(map_cmp_path)) as db:
+                db.set_many(map_cmp_entries)
+
+        def write_map_global_seal():
+            with BinForge.create(str(map_glob_path), global_compress=True) as db:
+                db.set_many(map_cmp_entries)
+                db.seal()
+
+        def write_struct_default():
+            with BinForge.create(str(struct_path), struct_mode=True) as db:
+                db.register_struct("Player", ["id", "name", "hp", "pos", "inventory"])
+                db.register_struct("WorldState", ["tick", "weather", "players_online"])
+                batch = {
+                    k: {
+                        "id": p.id,
+                        "name": p.name,
+                        "hp": p.hp,
+                        "pos": p.pos,
+                        "inventory": p.inventory,
+                    }
+                    for k, p in players.items()
+                }
+                batch["world_state"] = Record(
+                    {
+                        "tick": world.tick,
+                        "weather": world.weather,
+                        "players_online": world.players_online,
+                    }
+                ).capacity(256)
+                db.set_many(batch)
+
+        def write_struct_typed():
+            with BinForge.create(
+                str(struct_typ_path),
+                struct_mode=True,
+                custom_magic=b"BNCH",
+            ) as db:
+                db.register_struct(
+                    "Player",
+                    ["id", "name", "hp", "pos", "inventory"],
+                    field_opts={
+                        "id": Record.u16(),
+                        "hp": Record.u16(),
+                        "inventory": Record.u16(),
+                    },
                 )
-                db.flush()
-        t_bf_map_edit = time.perf_counter() - t0
-
-        # Struct Mode (Typed)
-        t0 = time.perf_counter()
-        with BinForge.open(str(bf_struct_typed_file)) as db:
-            for tick in range(1, num_edits + 1):
-                db["world_state"] = WorldState(
-                    tick=tick, weather="rain", players_online=num_records
+                db.register_struct(
+                    "WorldState",
+                    ["tick", "weather", "players_online"],
+                    field_opts={
+                        "tick": Record.u8(),
+                        "players_online": Record.u16(),
+                    },
                 )
-                db.flush()
-        t_bf_struct_edit = time.perf_counter() - t0
+                batch = {
+                    k: {
+                        "id": Record.u16(p.id),
+                        "name": p.name,
+                        "hp": Record.u16(p.hp),
+                        "pos": p.pos,
+                        "inventory": [Record.u16(x) for x in p.inventory],
+                    }
+                    for k, p in players.items()
+                }
+                batch["world_state"] = Record(
+                    {
+                        "tick": Record.u8(world.tick),
+                        "weather": world.weather,
+                        "players_online": Record.u16(world.players_online),
+                    }
+                ).capacity(256)
+                db.set_many(batch)
 
-        # ------------------------------------------------------------------
-        # 3. Point reads (100 reads of 1 key via mmap)
-        # ------------------------------------------------------------------
-        t0 = time.perf_counter()
-        for _ in range(100):
-            with open(json_file, "r", encoding="utf-8") as f:
-                val_json = json.load(f)["player_2500"]
-        t_json_point_read = time.perf_counter() - t0
+        def write_struct_global_seal():
+            with BinForge.create(
+                str(struct_glob_path),
+                struct_mode=True,
+                global_compress=True,
+            ) as db:
+                db.register_struct(
+                    "Player",
+                    ["id", "name", "hp", "pos", "inventory"],
+                    field_opts={
+                        "id": Record.u16(),
+                        "hp": Record.u16(),
+                        "inventory": Record.u16(),
+                    },
+                )
+                db.register_struct(
+                    "WorldState",
+                    ["tick", "weather", "players_online"],
+                    field_opts={
+                        "tick": Record.u8(),
+                        "players_online": Record.u16(),
+                    },
+                )
+                batch = {
+                    k: {
+                        "id": Record.u16(p.id),
+                        "name": p.name,
+                        "hp": Record.u16(p.hp),
+                        "pos": p.pos,
+                        "inventory": [Record.u16(x) for x in p.inventory],
+                    }
+                    for k, p in players.items()
+                }
+                batch["world_state"] = Record(
+                    {
+                        "tick": Record.u8(world.tick),
+                        "weather": world.weather,
+                        "players_online": Record.u16(world.players_online),
+                    }
+                ).capacity(256)
+                db.set_many(batch)
+                db.seal()
 
-        # Map Mode (compact_ints)
-        t0 = time.perf_counter()
-        with BinForge.open_mmap(str(bf_map_compact_file)) as db:
+        t_map_write = measure_median_ms(write_map_default, repeats=repeats)
+        t_map_cmp_write = measure_median_ms(write_map_compact, repeats=repeats)
+        t_map_glob_write = measure_median_ms(write_map_global_seal, repeats=repeats)
+
+        t_struct_write = measure_median_ms(write_struct_default, repeats=repeats)
+        t_struct_typ_write = measure_median_ms(write_struct_typed, repeats=repeats)
+        t_struct_glob_write = measure_median_ms(
+            write_struct_global_seal, repeats=repeats
+        )
+
+        with BinForge.open(str(struct_glob_path)) as opened_glob:
+            assert opened_glob.global_compress is True
+            assert opened_glob.has_global_hash is True
+            assert opened_glob.verify_global_hash() is True
+
+        # 2. Point updates + flush
+        def edit_json():
+            for tick in range(1, num_edits + 1):
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                data["world_state"]["tick"] = tick % 255
+                json_path.write_text(json.dumps(data), encoding="utf-8")
+
+        def edit_map():
+            with BinForge.open(str(map_path)) as db:
+                for tick in range(1, num_edits + 1):
+                    db.set(
+                        "world_state",
+                        Record(
+                            {
+                                "tick": tick % 255,
+                                "weather": "rain",
+                                "players_online": world.players_online,
+                            }
+                        ).capacity(256),
+                    )
+                    db.flush()
+
+        def edit_struct():
+            with BinForge.open(str(struct_typ_path)) as db:
+                for tick in range(1, num_edits + 1):
+                    db.set(
+                        "world_state",
+                        Record(
+                            {
+                                "tick": Record.u8(tick % 255),
+                                "weather": "rain",
+                                "players_online": Record.u16(world.players_online),
+                            }
+                        ).capacity(256),
+                    )
+                    db.flush()
+
+        t_json_edit = measure_median_ms(edit_json, repeats=repeats)
+        t_map_edit = measure_median_ms(edit_map, repeats=repeats)
+        t_struct_edit = measure_median_ms(edit_struct, repeats=repeats)
+
+        # 3. 100 point reads (mmap)
+        def point_read_json():
+            sink = None
             for _ in range(100):
-                val_map = db["player_2500"]
-        t_bf_map_point_read = time.perf_counter() - t0
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                sink = data.get(sample_key)
+            return sink
 
-        # Struct Mode (Typed)
-        t0 = time.perf_counter()
-        with BinForge.open_mmap(str(bf_struct_typed_file)) as db:
+        def point_read_map():
+            db = BinForge.open_mmap(str(map_cmp_path))
+            sink = None
+            for _ in range(100):
+                sink = db.get(sample_key)
+            return sink
+
+        def point_read_struct():
+            db = BinForge.open_mmap(str(struct_typ_path))
             assert db.custom_magic == b"BNCH"
+            sink = None
             for _ in range(100):
-                val_struct = db["player_2500"]
-        t_bf_struct_point_read = time.perf_counter() - t0
+                sink = db.get(sample_key)
+            return sink
 
-        assert val_json == val_map == val_struct
+        t_json_point = measure_median_ms(point_read_json, repeats=repeats)
+        t_map_point = measure_median_ms(point_read_map, repeats=repeats)
+        t_struct_point = measure_median_ms(point_read_struct, repeats=repeats)
 
-        # ------------------------------------------------------------------
-        # 4. Full database read (parallel rayon mmap via get_all)
-        # ------------------------------------------------------------------
-        t0 = time.perf_counter()
-        with open(json_file, "r", encoding="utf-8") as f:
-            all_json = json.load(f)
-        t_json_full_read = time.perf_counter() - t0
+        # 4. Full DB read (parallel mmap)
+        def full_read_json():
+            return json.loads(json_path.read_text(encoding="utf-8"))
 
-        # Map Mode (compact_ints)
-        t0 = time.perf_counter()
-        with BinForge.open_mmap(str(bf_map_compact_file)) as db:
-            all_map = db.get_all()
-        t_bf_map_full_read = time.perf_counter() - t0
+        def full_read_map():
+            db = BinForge.open_mmap(str(map_cmp_path))
+            return db.get_all()
 
-        # Struct Mode (Typed)
-        t0 = time.perf_counter()
-        with BinForge.open_mmap(str(bf_struct_typed_file)) as db:
-            all_struct = db.get_all()
-        t_bf_struct_full_read = time.perf_counter() - t0
+        def full_read_struct():
+            db = BinForge.open_mmap(str(struct_typ_path))
+            return db.get_all()
 
-        assert len(all_json) == len(all_map) == len(all_struct)
-
-        # ------------------------------------------------------------------
-        # Summary table
-        # ------------------------------------------------------------------
-        json_kb = os.path.getsize(json_file) / 1024
-        bf_map_kb = os.path.getsize(bf_map_file) / 1024
-        bf_map_compact_kb = os.path.getsize(bf_map_compact_file) / 1024
-        bf_map_zstd_kb = os.path.getsize(bf_map_zstd_file) / 1024
-        bf_struct_kb = os.path.getsize(bf_struct_file) / 1024
-        bf_struct_typed_kb = os.path.getsize(bf_struct_typed_file) / 1024
-        bf_struct_zstd_kb = os.path.getsize(bf_struct_zstd_file) / 1024
-        saved_pct = (1.0 - bf_struct_typed_kb / bf_map_kb) * 100.0
+        t_json_full = measure_median_ms(full_read_json, repeats=repeats)
+        t_map_full = measure_median_ms(full_read_map, repeats=repeats)
+        t_struct_full = measure_median_ms(full_read_struct, repeats=repeats)
 
         print("\n" + "=" * 102)
         print(
@@ -247,35 +383,47 @@ def run_benchmark(num_records: int = 5000, num_edits: int = 100) -> None:
         )
         print("-" * 102)
         print(
-            f"{'1. Full write (default i64)':<38} | {fmt_ms(t_json_write)} | {fmt_ms(t_bf_map_write)} | {fmt_ms(t_bf_struct_write)} | {t_json_write / t_bf_struct_write:10.1f}x"
+            f"{'1. Full write (default i64)':<38} | {t_json_write:8.2f} ms | {t_map_write:8.2f} ms | {t_struct_write:8.2f} ms | {t_json_write / t_struct_write:10.1f}x"
         )
         print(
-            f"{'   Full write (compact / typed ints)':<38} | {fmt_ms(t_json_write)} | {fmt_ms(t_bf_map_compact_write)} | {fmt_ms(t_bf_struct_typed_write)} | {t_json_write / t_bf_struct_typed_write:10.1f}x"
+            f"{'   Full write (compact / typed ints)':<38} | {t_json_write:8.2f} ms | {t_map_cmp_write:8.2f} ms | {t_struct_typ_write:8.2f} ms | {t_json_write / t_struct_typ_write:10.1f}x"
         )
         print(
-            f"{'   Full write (+ Zstd)':<38} | {fmt_ms(t_json_write)} | {fmt_ms(t_bf_map_zstd_write)} | {fmt_ms(t_bf_struct_zstd_write)} | {t_json_write / t_bf_struct_zstd_write:10.1f}x"
+            f"{'   Full write (global Zstd + seal)':<38} | {t_json_write:8.2f} ms | {t_map_glob_write:8.2f} ms | {t_struct_glob_write:8.2f} ms | {t_json_write / t_struct_glob_write:10.1f}x"
         )
         print(
-            f"{'2. 100 point updates + flush':<38} | {fmt_ms(t_json_edit)} | {fmt_ms(t_bf_map_edit)} | {fmt_ms(t_bf_struct_edit)} | {t_json_edit / t_bf_struct_edit:10.1f}x"
+            f"{f'2. {num_edits} point updates + flush':<38} | {t_json_edit:8.2f} ms | {t_map_edit:8.2f} ms | {t_struct_edit:8.2f} ms | {t_json_edit / t_struct_edit:10.1f}x"
         )
         print(
-            f"{'3. 100 point reads (mmap)':<38} | {fmt_ms(t_json_point_read)} | {fmt_ms(t_bf_map_point_read)} | {fmt_ms(t_bf_struct_point_read)} | {t_json_point_read / t_bf_struct_point_read:10.1f}x"
+            f"{'3. 100 point reads (mmap)':<38} | {t_json_point:8.2f} ms | {t_map_point:8.2f} ms | {t_struct_point:8.2f} ms | {t_json_point / t_struct_point:10.1f}x"
         )
         print(
-            f"{'4. Full DB read (parallel mmap)':<38} | {fmt_ms(t_json_full_read)} | {fmt_ms(t_bf_map_full_read)} | {fmt_ms(t_bf_struct_full_read)} | {t_json_full_read / t_bf_struct_full_read:10.1f}x"
+            f"{'4. Full DB read (parallel mmap)':<38} | {t_json_full:8.2f} ms | {t_map_full:8.2f} ms | {t_struct_full:8.2f} ms | {t_json_full / t_struct_full:10.1f}x"
         )
         print("=" * 102)
+
+        json_kb = kb(json_path)
+        map_kb = kb(map_path)
+        map_cmp_kb = kb(map_cmp_path)
+        map_glob_kb = kb(map_glob_path)
+        struct_kb = kb(struct_path)
+        struct_typ_kb = kb(struct_typ_path)
+        struct_glob_kb = kb(struct_glob_path)
+
+        pct_vs_map = ((struct_typ_kb / map_cmp_kb) - 1.0) * 100.0 if map_cmp_kb else 0.0
+        pct_vs_json = ((struct_typ_kb / json_kb) - 1.0) * 100.0 if json_kb else 0.0
+
         print(
             f"Disk size:\n"
             f"  JSON                       = {json_kb:6.1f} KB\n"
-            f"  BinForge (Map, i64)        = {bf_map_kb:6.1f} KB\n"
-            f"  BinForge (Map, compact)    = {bf_map_compact_kb:6.1f} KB\n"
-            f"  BinForge (Map + Zstd)      = {bf_map_zstd_kb:6.1f} KB\n"
-            f"  BinForge (Struct, i64)     = {bf_struct_kb:6.1f} KB\n"
-            f"  BinForge (Struct, typed)   = {bf_struct_typed_kb:6.1f} KB  (saved {saved_pct:.1f}% vs Map)\n"
-            f"  BinForge (Struct + Zstd)   = {bf_struct_zstd_kb:6.1f} KB"
+            f"  BinForge (Map, i64)        = {map_kb:6.1f} KB\n"
+            f"  BinForge (Map, compact)    = {map_cmp_kb:6.1f} KB\n"
+            f"  BinForge (Map + glob Zstd) = {map_glob_kb:6.1f} KB\n"
+            f"  BinForge (Struct, i64)     = {struct_kb:6.1f} KB\n"
+            f"  BinForge (Struct, typed)   = {struct_typ_kb:6.1f} KB  ({pct_vs_map:+.1f}% vs Map(cmp), {pct_vs_json:+.1f}% vs JSON)\n"
+            f"  BinForge (Struct + glob Zstd)= {struct_glob_kb:6.1f} KB"
         )
 
 
 if __name__ == "__main__":
-    run_benchmark()
+    main()
