@@ -27,8 +27,8 @@ test-all: test-core test-py
 
 # Запустить примеры в Rust и Python
 examples:
-    cargo run --package binforge --example basic_usage && cargo run --package binforge --example struct_and_field_options
-    cd /d python && uv run python examples/basic_usage.py && uv run python examples/struct_and_field_options.py
+    cargo run --package binforge --example basic_usage && cargo run --package binforge --example struct_and_field_options && cargo run --package binforge --example files_and_dirs
+    cd /d python && uv run python examples/basic_usage.py && uv run python examples/struct_and_field_options.py && uv run python examples/files_and_dirs.py
 
 # Полный масштабный прогон: строгий clippy + тесты core + build/develop + тесты python
 ci: clippy-all test-core test-py
