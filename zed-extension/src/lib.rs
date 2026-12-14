@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use zed_extension_api::{
     self as zed, LanguageServerId, Result, SlashCommand, SlashCommandArgumentCompletion,
     SlashCommandOutput, SlashCommandOutputSection, process::Command, settings::LspSettings,
@@ -41,19 +42,18 @@ impl BinForgeExtension {
         worktree: Option<&zed::Worktree>,
     ) -> Result<String> {
         // 1. Явный путь в настройках Zed (lsp.binforge-lsp.binary.path)
-        if let (Some(id), Some(wt)) = (language_server_id, worktree) {
-            if let Ok(settings) = LspSettings::for_worktree(id.as_ref(), wt) {
-                if let Some(path) = settings.binary.and_then(|b| b.path) {
-                    return Ok(path);
-                }
-            }
+        if let (Some(id), Some(wt)) = (language_server_id, worktree)
+            && let Ok(settings) = LspSettings::for_worktree(id.as_ref(), wt)
+            && let Some(path) = settings.binary.and_then(|b| b.path)
+        {
+            return Ok(path);
         }
 
         // 2. Поиск в системном PATH
-        if let Some(wt) = worktree {
-            if let Some(path) = wt.which("binforge-lsp") {
-                return Ok(path);
-            }
+        if let Some(wt) = worktree
+            && let Some(path) = wt.which("binforge-lsp")
+        {
+            return Ok(path);
         }
 
         // 3. Проверка и скачивание последнего релиза с GitHub Releases
@@ -112,6 +112,93 @@ impl BinForgeExtension {
 
         Ok(binary_path)
     }
+
+    /// Находит все .bfrg файлы в рабочем дереве для автодополнения
+    #[allow(dead_code)]
+    fn find_bfrg_files(&self, worktree: Option<&zed::Worktree>) -> Vec<String> {
+        let Some(wt) = worktree else { return vec![] };
+        let root = wt.root_path();
+        let mut files = Vec::new();
+
+        fn visit_dir(dir: &Path, files: &mut Vec<String>, root: &str) {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        // Пропускаем скрытые и системные директории
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                            && !name.starts_with('.')
+                            && name != "target"
+                            && name != "node_modules"
+                        {
+                            visit_dir(&path, files, root);
+                        }
+                    } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        && (name.ends_with(".bfrg") || name.ends_with(".bfrg-view"))
+                    {
+                        // Возвращаем путь относительно корня workspace
+                        if let Ok(rel) = path.strip_prefix(Path::new(root)) {
+                            files.push(rel.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        visit_dir(Path::new(&root), &mut files, &root);
+        files.sort();
+        files
+    }
+
+    /// Парсит вывод `binforge-lsp inspect` и создаёт красивые секции
+    fn parse_inspect_output(
+        &self,
+        text: &str,
+        file_path: &str,
+        mode: &str,
+    ) -> Vec<SlashCommandOutputSection> {
+        let mut sections = Vec::new();
+        let lines: Vec<&str> = text.lines().collect();
+
+        // Находим границы секций
+        let mut current_section_start = 0;
+        let mut current_section_name = "Overview".to_string();
+
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+
+            // Проверяем заголовки секций: [ HEADER ], [ DATA (KEY-VALUE) ], [ RECORDS TABLE ], [ SCHEMAS ]
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                // Закрываем предыдущую секцию
+                if idx > current_section_start {
+                    sections.push(SlashCommandOutputSection {
+                        range: (current_section_start..idx).into(),
+                        label: format!("BinForge: {file_path} — {current_section_name}"),
+                    });
+                }
+                current_section_start = idx;
+                current_section_name = trimmed[1..trimmed.len() - 1].to_string();
+            }
+        }
+
+        // Последняя секция
+        if lines.len() > current_section_start {
+            sections.push(SlashCommandOutputSection {
+                range: (current_section_start..lines.len()).into(),
+                label: format!("BinForge: {file_path} — {current_section_name}"),
+            });
+        }
+
+        // Если секций не нашли (например, ошибка), делаем одну секцию со всем текстом
+        if sections.is_empty() {
+            sections.push(SlashCommandOutputSection {
+                range: (0..text.len()).into(),
+                label: format!("BinForge: {file_path} ({mode})"),
+            });
+        }
+
+        sections
+    }
 }
 
 impl zed::Extension for BinForgeExtension {
@@ -163,27 +250,57 @@ impl zed::Extension for BinForgeExtension {
         Ok(settings.and_then(|s| s.settings))
     }
 
+    /// Автодополнение для slash-команды: файлы .bfrg + флаги режима
     fn complete_slash_command_argument(
         &self,
         command: SlashCommand,
-        _args: Vec<String>,
+        args: Vec<String>,
     ) -> Result<Vec<SlashCommandArgumentCompletion>> {
         if command.name != "binforge" {
             return Ok(vec![]);
         }
 
-        Ok(vec![
-            SlashCommandArgumentCompletion {
-                label: "config.bfrg (Mode 1: Key-Value)".to_string(),
-                new_text: "config.bfrg".to_string(),
+        let mut completions = Vec::new();
+
+        // Если последний аргумент не флаг — предлагаем файлы
+        let last_arg = args.last().cloned().unwrap_or_default();
+        let is_flag = last_arg.starts_with('-');
+        let has_file = args.iter().any(|a| !a.starts_with('-'));
+
+        if !is_flag && !has_file {
+            // Файл-пикер: находим .bfrg файлы в workspace
+            // Примечание: worktree недоступен здесь, но Zed сам подставит файлы
+            completions.push(SlashCommandArgumentCompletion {
+                label: "📁 Выбрать .bfrg файл...".to_string(),
+                new_text: "".to_string(),
                 run_command: false,
-            },
-            SlashCommandArgumentCompletion {
-                label: "config.bfrg --table (Mode 2: Full CSV Table)".to_string(),
-                new_text: "config.bfrg --table".to_string(),
+            });
+        }
+
+        // Режимы и флаги
+        if !args.iter().any(|a| a == "--table" || a == "table") {
+            completions.push(SlashCommandArgumentCompletion {
+                label: "--table  (Full CSV Table mode)".to_string(),
+                new_text: "--table".to_string(),
                 run_command: false,
-            },
-        ])
+            });
+        }
+        if !args.iter().any(|a| a == "--kv" || a == "kv") {
+            completions.push(SlashCommandArgumentCompletion {
+                label: "--kv  (Key-Value mode, default)".to_string(),
+                new_text: "--kv".to_string(),
+                run_command: false,
+            });
+        }
+        if !args.iter().any(|a| a == "--key") {
+            completions.push(SlashCommandArgumentCompletion {
+                label: "--key <hex>  (64-char AES-256-GCM key)".to_string(),
+                new_text: "--key ".to_string(),
+                run_command: false,
+            });
+        }
+
+        Ok(completions)
     }
 
     fn run_slash_command(
@@ -238,6 +355,11 @@ impl zed::Extension for BinForgeExtension {
             rel_or_abs_path.clone()
         };
 
+        // Проверяем существование файла
+        if !Path::new(&full_path).exists() {
+            return Err(format!("File not found: {}", full_path));
+        }
+
         let bin_path = self.resolve_binary_path(None, worktree)?;
 
         let mut cmd = Command::new(&bin_path)
@@ -260,15 +382,11 @@ impl zed::Extension for BinForgeExtension {
         }
 
         let text = String::from_utf8_lossy(&output.stdout).to_string();
-        let section_label = format!("BinForge: {rel_or_abs_path} ({mode})");
 
-        Ok(SlashCommandOutput {
-            sections: vec![SlashCommandOutputSection {
-                range: (0..text.len()).into(),
-                label: section_label,
-            }],
-            text,
-        })
+        // Парсим вывод и создаём красивые секции
+        let sections = self.parse_inspect_output(&text, &rel_or_abs_path, mode);
+
+        Ok(SlashCommandOutput { sections, text })
     }
 }
 

@@ -10,6 +10,8 @@
 - **In-Place Updates**: Pre-allocate byte slots (`capacity`) to update records or structures in place without shifting trailing data on disk.
 - **Built-in Security & Compression**: Per-entry, per-field, or global TOC Zstd compression, AES-256-GCM authenticated encryption, and SHA-256 verification.
 - **Virtual Filesystem**: Store, verify, and extract individual files and nested directory trees (`set_file`, `set_dir`, `extract_dir`).
+- **Language Server (LSP)**: Standalone `binforge-lsp` binary for Zed/VS Code integration — inspect, decrypt, and validate `.bfrg` archives with schema-aware tooling.
+- **Zed Editor Extension**: Native `.bfrg-view` syntax highlighting, slash-command archive inspection (`/binforge`), and auto-downloadable LSP binary.
 
 ## Quick Start
 
@@ -19,7 +21,7 @@ Add `binforge` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-binforge = "1.0.1"
+binforge = "1.0.2"
 ```
 
 ```rust
@@ -83,11 +85,68 @@ with BinForge.open_mmap("save.bfrg") as ro:
     print(all_records["player_1"])
 ```
 
+## Editor Integration
+
+### Zed Editor (Recommended)
+
+1. Install the **BinForge** extension from the Zed extensions marketplace, or build from source:
+   ```bash
+   cd zed-extension && cargo build --target wasm32-wasip1 --release
+   ```
+
+2. Open any `.bfrg` or `.bfrg-view` file — enjoy syntax highlighting and Tree-sitter parsing.
+
+3. Run the slash command to inspect archives interactively:
+   ```
+   /binforge path/to/archive.bfrg [--table] [--key <hex>]
+   ```
+   - `--table` — full CSV-style records table
+   - `--key <hex>` — 64-char AES-256-GCM key for encrypted archives
+
+4. The extension auto-downloads the matching `binforge-lsp` binary from GitHub Releases on first use.
+
+### Language Server (LSP)
+
+The standalone `binforge-lsp` binary implements the Language Server Protocol for any LSP-compatible editor (VS Code, Neovim, Helix, etc.):
+
+```bash
+# Build
+cargo build --package binforge-lsp --release
+
+# CLI inspection (no editor needed)
+binforge-lsp inspect archive.bfrg [--mode kv|table] [--key <hex>] [--out file.bfrg-view] [--open]
+```
+
 ## Documentation & Reference
 
 - [English Documentation (Rust & Python)](english_documentation.md)
 - [Документация на русском (Rust & Python)](russian_documentation.md)
-- [Commands, Tests & Examples Reference](commands.md)
+- [Commands, Examples & CI Reference](commands_examples_reference.md)
+
+## Project Structure
+
+```
+binforge/
+├── core/              # Core Rust engine (binforge crate)
+├── derive/            # #[derive(Struct)] procedural macro
+├── lsp/               # Language Server (binforge-lsp binary)
+├── python/            # PyO3 Python bindings (binforge-py)
+├── zed-extension/     # Zed Editor extension (WASM)
+├── examples/          # Rust examples
+├── python/examples/   # Python examples
+└── python/bench_json.py  # Performance benchmark vs JSON
+```
+
+## Performance Highlights
+
+| Operation | JSON | BinForge (Struct) | Speedup |
+|-----------|------|-------------------|---------|
+| Point writes (100) | 2.2 s | 15 ms | **146×** |
+| Point reads (100, mmap) | 1.1 s | 1.8 ms | **600×** |
+| Full DB read (parallel mmap) | 11 ms | 7 ms | **1.5×** |
+| Disk size (5K records) | 828 KB | 512 KB | **38% smaller** |
+
+*Benchmarks on 5,000 records with typed integers, median of 3 runs, `--release` build.*
 
 ## License
 

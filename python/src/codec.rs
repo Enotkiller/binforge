@@ -372,29 +372,35 @@ pub fn py_to_value(obj: &Bound<'_, PyAny>, compact_ints: bool) -> PyResult<Value
         return Ok(Value::Bool(obj.extract::<bool>()?));
     }
     if obj.is_instance_of::<PyInt>() {
-        if compact_ints {
-            if let Ok(v) = obj.extract::<u8>() {
-                return Ok(Value::U8(v));
-            }
-            if let Ok(v) = obj.extract::<i8>() {
-                return Ok(Value::I8(v));
-            }
-            if let Ok(v) = obj.extract::<u16>() {
-                return Ok(Value::U16(v));
-            }
-            if let Ok(v) = obj.extract::<i16>() {
-                return Ok(Value::I16(v));
-            }
-            if let Ok(v) = obj.extract::<u32>() {
-                return Ok(Value::U32(v));
-            }
-            if let Ok(v) = obj.extract::<i32>() {
-                return Ok(Value::I32(v));
-            }
-        }
+        // Extract once as i64 (handles most Python ints) to avoid multiple extract calls
         if let Ok(v) = obj.extract::<i64>() {
+            if compact_ints {
+                // Check ranges and pick the smallest fitting type
+                if v >= 0 {
+                    if v <= u8::MAX as i64 {
+                        return Ok(Value::U8(v as u8));
+                    }
+                    if v <= u16::MAX as i64 {
+                        return Ok(Value::U16(v as u16));
+                    }
+                    if v <= u32::MAX as i64 {
+                        return Ok(Value::U32(v as u32));
+                    }
+                } else {
+                    if v >= i8::MIN as i64 && v <= i8::MAX as i64 {
+                        return Ok(Value::I8(v as i8));
+                    }
+                    if v >= i16::MIN as i64 && v <= i16::MAX as i64 {
+                        return Ok(Value::I16(v as i16));
+                    }
+                    if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+                        return Ok(Value::I32(v as i32));
+                    }
+                }
+            }
             return Ok(Value::I64(v));
         }
+        // Fallback for values exceeding i64 range
         if let Ok(v) = obj.extract::<u64>() {
             return Ok(Value::U64(v));
         }

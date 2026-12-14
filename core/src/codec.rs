@@ -1047,3 +1047,317 @@ fn read_str<R: Read>(r: &mut R) -> BFResult<String> {
     debug!("Read str {res}");
     Ok(res)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_head_flags_roundtrip() {
+        let flags = HeadFlags {
+            struct_mode: true,
+            global_compress: true,
+            global_encrypt: false,
+            has_custom_magic: true,
+            has_global_hash: true,
+        };
+        let bytes = flags.get_bytes();
+        let decoded = HeadFlags::from_bytes(bytes);
+        assert!(decoded.struct_mode);
+        assert!(decoded.global_compress);
+        assert!(!decoded.global_encrypt);
+        assert!(decoded.has_custom_magic);
+        assert!(decoded.has_global_hash);
+    }
+
+    #[test]
+    fn test_head_flags_default() {
+        let flags = HeadFlags::default();
+        assert!(!flags.struct_mode);
+        assert!(!flags.global_compress);
+        assert!(!flags.global_encrypt);
+        assert!(!flags.has_custom_magic);
+        assert!(!flags.has_global_hash);
+    }
+
+    #[test]
+    fn test_head_write_read_roundtrip() {
+        let head = Head {
+            flags: HeadFlags::default(),
+            table_offset: 100,
+            table_size: 200,
+            custom_magic: None,
+            global_nonce: None,
+        };
+        let mut buf = Vec::new();
+        head.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Head::read_from(&mut cursor).unwrap();
+        assert_eq!(decoded.table_offset, 100);
+        assert_eq!(decoded.table_size, 200);
+        assert_eq!(decoded.custom_magic, None);
+    }
+
+    #[test]
+    fn test_head_write_read_with_custom_magic_and_nonce() {
+        let head = Head {
+            flags: HeadFlags {
+                has_custom_magic: true,
+                global_encrypt: true,
+                ..HeadFlags::default()
+            },
+            table_offset: 50,
+            table_size: 100,
+            custom_magic: Some(*b"TEST"),
+            global_nonce: Some([1u8; 12]),
+        };
+        let mut buf = Vec::new();
+        head.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Head::read_from(&mut cursor).unwrap();
+        assert_eq!(decoded.custom_magic, Some(*b"TEST"));
+        assert_eq!(decoded.global_nonce, Some([1u8; 12]));
+    }
+
+    #[test]
+    fn test_options_mask_write_read_roundtrip() {
+        let mask = OptionsMask {
+            raw_size: Some(100),
+            stored_size: Some(80),
+            capacity: Some(256),
+            nonce: Some([1u8; 12]),
+            sha256: Some([2u8; 32]),
+            parent: Some("parent_key".into()),
+        };
+        let mut buf = Vec::new();
+        mask.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = OptionsMask::read_from(&mut cursor).unwrap();
+        assert_eq!(decoded.raw_size, Some(100));
+        assert_eq!(decoded.stored_size, Some(80));
+        assert_eq!(decoded.capacity, Some(256));
+        assert_eq!(decoded.nonce, Some([1u8; 12]));
+        assert_eq!(decoded.sha256, Some([2u8; 32]));
+        assert_eq!(decoded.parent, Some("parent_key".into()));
+    }
+
+    #[test]
+    fn test_options_mask_default() {
+        let mask = OptionsMask::default();
+        assert!(mask.raw_size.is_none());
+        assert!(mask.stored_size.is_none());
+        assert!(mask.capacity.is_none());
+        assert!(mask.nonce.is_none());
+        assert!(mask.sha256.is_none());
+        assert!(mask.parent.is_none());
+        assert!(mask.is_plain_inline());
+    }
+
+    #[test]
+    fn test_record_write_read_roundtrip() {
+        let mask = OptionsMask {
+            raw_size: Some(10),
+            stored_size: Some(8),
+            ..Default::default()
+        };
+        let record = Record {
+            key: "test_key".into(),
+            val_type: ValueType::I32,
+            offset: 42,
+            mask,
+        };
+        let mut buf = Vec::new();
+        record.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Record::read_from(&mut cursor).unwrap();
+        assert_eq!(decoded.key, "test_key");
+        assert_eq!(decoded.val_type, ValueType::I32);
+        assert_eq!(decoded.offset, 42);
+    }
+
+    #[test]
+    fn test_struct_schema_write_read_roundtrip() {
+        let schema = StructSchema {
+            id: 1,
+            name: "TestStruct".into(),
+            fields: vec!["field1".into(), "field2".into()],
+            field_options: vec![EntryOptions::new().compress(), EntryOptions::default()],
+            field_capacity: Some(100),
+        };
+        let mut buf = Vec::new();
+        schema.write_to(&mut buf).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = StructSchema::read_from(&mut cursor).unwrap();
+        assert_eq!(decoded.id, 1);
+        assert_eq!(decoded.name, "TestStruct");
+        assert_eq!(decoded.fields, vec!["field1", "field2"]);
+        assert_eq!(decoded.field_capacity, Some(100));
+    }
+
+    #[test]
+    fn test_table_serialize_deserialize_roundtrip() {
+        let mut table = Table::default();
+        table.schemas.insert(
+            1,
+            StructSchema {
+                id: 1,
+                name: "Test".into(),
+                fields: vec!["a".into()],
+                field_options: vec![EntryOptions::default()],
+                field_capacity: None,
+            },
+        );
+        table.records.insert(
+            "key1".into(),
+            Record {
+                key: "key1".into(),
+                val_type: ValueType::I32,
+                offset: 0,
+                mask: OptionsMask::default(),
+            },
+        );
+
+        let body = table.serialize_body(true).unwrap();
+        let (schemas, records) = Table::deserialize_body(&body, true).unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(records.len(), 1);
+        assert!(records.contains_key("key1"));
+    }
+
+    #[test]
+    fn test_value_type_try_from() {
+        assert_eq!(ValueType::try_from(0).unwrap(), ValueType::Null);
+        assert_eq!(ValueType::try_from(1).unwrap(), ValueType::Bool);
+        assert_eq!(ValueType::try_from(14).unwrap(), ValueType::Str);
+        assert_eq!(ValueType::try_from(21).unwrap(), ValueType::Struct);
+        assert!(ValueType::try_from(99).is_err());
+    }
+
+    #[test]
+    fn test_value_roundtrip_i64() {
+        let val = Value::I64(42);
+        let mut buf = Vec::new();
+        val.write_to(&mut buf, None).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Value::read_from(&mut cursor, ValueType::I64).unwrap();
+        assert_eq!(decoded, Value::I64(42));
+    }
+
+    #[test]
+    fn test_value_roundtrip_string() {
+        let val = Value::Str("hello world".into());
+        let mut buf = Vec::new();
+        val.write_to(&mut buf, None).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Value::read_from(&mut cursor, ValueType::Str).unwrap();
+        assert_eq!(decoded, Value::Str("hello world".into()));
+    }
+
+    #[test]
+    fn test_value_roundtrip_bytes() {
+        let val = Value::Bytes(vec![1, 2, 3, 4, 5]);
+        let mut buf = Vec::new();
+        val.write_to(&mut buf, None).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Value::read_from(&mut cursor, ValueType::Bytes).unwrap();
+        assert_eq!(decoded, Value::Bytes(vec![1, 2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn test_value_roundtrip_bool() {
+        let val = Value::Bool(true);
+        let mut buf = Vec::new();
+        val.write_to(&mut buf, None).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Value::read_from(&mut cursor, ValueType::Bool).unwrap();
+        assert_eq!(decoded, Value::Bool(true));
+    }
+
+    #[test]
+    fn test_value_roundtrip_map() {
+        let mut map = HashMap::new();
+        map.insert("a".into(), Value::I32(1));
+        map.insert("b".into(), Value::Str("hello".into()));
+        let val = Value::Map(map);
+        let mut buf = Vec::new();
+        val.write_to(&mut buf, None).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Value::read_from(&mut cursor, ValueType::Map).unwrap();
+        assert_eq!(decoded, val);
+    }
+
+    #[test]
+    fn test_value_roundtrip_array() {
+        let val = Value::Array(
+            ValueType::I32,
+            vec![Value::I32(1), Value::I32(2), Value::I32(3)],
+        );
+        let mut buf = Vec::new();
+        val.write_to(&mut buf, None).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Value::read_from(&mut cursor, ValueType::Array).unwrap();
+        assert_eq!(decoded, val);
+    }
+
+    #[test]
+    fn test_value_roundtrip_struct() {
+        let val = Value::Struct(
+            1,
+            FieldIndexWidth::U8,
+            vec![PackedField {
+                field_index: 0,
+                val_type: ValueType::I32,
+                mask: OptionsMask::default(),
+                data: Vec::new(),
+                inline_value: Some(Value::I32(42)),
+            }],
+        );
+        let mut buf = Vec::new();
+        val.write_to(&mut buf, None).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = Value::read_from(&mut cursor, ValueType::Struct).unwrap();
+        assert_eq!(decoded, val);
+    }
+
+    #[test]
+    fn test_write_read_len_various_sizes() {
+        let sizes = [0usize, 1, 10, 100, 255, 256, 1000, 65535, 65536, 1000000];
+        for size in sizes {
+            let mut buf = Vec::new();
+            write_len(&mut buf, size, None).unwrap();
+            let mut cursor = Cursor::new(&buf);
+            let decoded = read_len(&mut cursor).unwrap();
+            assert_eq!(decoded, size);
+        }
+    }
+
+    #[test]
+    fn test_write_str_u16_roundtrip() {
+        let s = "hello world";
+        let mut buf = Vec::new();
+        write_str_u16(&mut buf, s).unwrap();
+        let mut cursor = Cursor::new(&buf);
+        let decoded = read_str_u16(&mut cursor).unwrap();
+        assert_eq!(decoded, s);
+    }
+
+    #[test]
+    fn test_value_val_type() {
+        assert_eq!(Value::Null.val_type(), ValueType::Null);
+        assert_eq!(Value::Bool(true).val_type(), ValueType::Bool);
+        assert_eq!(Value::I32(1).val_type(), ValueType::I32);
+        assert_eq!(Value::Str("a".into()).val_type(), ValueType::Str);
+        assert_eq!(Value::Bytes(vec![]).val_type(), ValueType::Bytes);
+        assert_eq!(
+            Value::Array(ValueType::I32, vec![]).val_type(),
+            ValueType::Array
+        );
+        assert_eq!(Value::Map(HashMap::new()).val_type(), ValueType::Map);
+        assert_eq!(
+            Value::Struct(1, FieldIndexWidth::U8, vec![]).val_type(),
+            ValueType::Struct
+        );
+    }
+}

@@ -1,7 +1,7 @@
 id = "binforge"
 name = "BinForge Archive Inspector"
 description = "Inspect BinForge (.bfrg and custom magic) binary archives in Key-Value or Full CSV Table mode with decryption support"
-version = "1.0.1"
+version = "1.0.2"
 schema_version = 1
 authors = ["Enotkiller"]
 repository = "https://github.com/Enotkiller/binforge"
@@ -9,6 +9,10 @@ repository = "https://github.com/Enotkiller/binforge"
 [language_servers.binforge-lsp]
 name = "BinForge LSP"
 languages = ["BinForge"]
+
+[languages.binforge-view]
+name = "BinForge View"
+extensions = ["bfrg-view"]
 
 [slash_commands.binforge]
 description = "Inspect or decrypt a BinForge (.bfrg) binary archive"

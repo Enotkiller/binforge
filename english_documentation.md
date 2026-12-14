@@ -8,6 +8,8 @@
 5. [Rust API Guide](#rust-api-guide)
 6. [Python API Guide](#python-api-guide)
 7. [Parallel Zero-Copy `mmap` Reads](#parallel-zero-copy-mmap-reads)
+8. [Language Server (LSP) & Editor Integration](#language-server-lsp--editor-integration)
+9. [Zed Editor Extension](#zed-editor-extension)
 
 ---
 
@@ -30,10 +32,10 @@ A BinForge archive (`.bfrg`) consists of three contiguous regions:
 ### Struct Mode
 - Schema-based storage where field names are registered once in the TOC (`StructSchema`) and replaced inside records by compact numeric field indices.
 - **Dynamic Field Index Width**: BinForge automatically picks the smallest integer width capable of indexing the schema's fields:
-  - `<= 255` fields $\rightarrow$ `u8` (1 byte per field index)
-  - `<= 65,535` fields $\rightarrow$ `u16` (2 bytes)
-  - `<= 4,294,967,295` fields $\rightarrow$ `u32` (4 bytes)
-  - `> 4,294,967,295` fields $\rightarrow$ `u64` (8 bytes)
+  - `<= 255` fields → `u8` (1 byte per field index)
+  - `<= 65,535` fields → `u16` (2 bytes)
+  - `<= 4,294,967,295` fields → `u32` (4 bytes)
+  - `> 4,294,967,295` fields → `u64` (8 bytes)
 - **Schema `field_capacity`**: You can pre-allocate a larger index width (e.g., `field_capacity = 256` reserves `u16` indices even if the struct initially has 5 fields). If an existing schema is updated with more fields than its current index width supports, BinForge automatically upgrades the width and re-encodes existing records of that schema.
 - **Zero-Overhead Inline Fields**: Fields without per-field `compress`, `encrypt`, `hash`, or `capacity` options are written inline immediately after the numeric field index and type tag—omitting the `OptionsMask` and `stored_size` header.
 
@@ -276,3 +278,101 @@ When an archive is opened with `open_mmap`, BinForge maps the file directly into
   - `ro["key"]` / `ro.get("key", default=None)` — single key lookup.
   - `ro.get_all()` — returns a `dict[str, Any]` decoded in parallel in Rust via `rayon`.
   - `ro.get_many(["k1", "k2"])` — returns a `dict[str, Any]` for the requested keys in parallel.
+
+---
+
+## Language Server (LSP) & Editor Integration
+
+### `binforge-lsp` — Standalone LSP Server
+
+`binforge-lsp` is a separate binary implementing the Language Server Protocol for `.bfrg` archives in any LSP-compatible editor (VS Code, Neovim, Helix, Emacs, Zed, etc.).
+
+#### Build
+```bash
+cargo build --package binforge-lsp --release
+# Binary: target/release/binforge-lsp (or .exe on Windows)
+```
+
+#### CLI Mode (No Editor Required)
+```bash
+# Basic archive inspection (Key-Value mode)
+binforge-lsp inspect archive.bfrg
+
+# Full CSV-style table mode
+binforge-lsp inspect archive.bfrg --mode table
+
+# Decrypt encrypted archive
+binforge-lsp inspect archive.bfrg --key <64_hex_chars>
+
+# Save report to .bfrg-view file
+binforge-lsp inspect archive.bfrg --out report.bfrg-view
+
+# Save and open in Zed
+binforge-lsp inspect archive.bfrg --out report.bfrg-view --open
+```
+
+#### LSP Features
+- **Hover** — hover over key/field shows type, size, compress/encrypt/hash flags, digest
+- **Go to Definition** — jump to struct schema definition
+- **Document Symbols** — outline of schemas and records in the archive
+- **Diagnostics** — integrity checks (hash, global_hash), warnings for encrypted entries without key
+- **Code Lens** — quick actions: verify, extract, decrypt
+
+#### Configuration (VS Code / Neovim / Zed)
+```json
+{
+  "lsp.binforge-lsp.binary.path": "/path/to/binforge-lsp",
+  "lsp.binforge-lsp.settings": {
+    "cipher_key": "optional_default_64_hex_chars"
+  }
+}
+```
+
+---
+
+## Zed Editor Extension
+
+Native Zed editor extension with full integration.
+
+### Installation
+1. **From Zed Marketplace** — search "BinForge" in Extensions.
+2. **From Source**:
+   ```bash
+   cd zed-extension
+   cargo build --target wasm32-wasip1 --release
+   # Output: target/wasm32-wasip1/release/binforge.wasm
+   ```
+
+### Features
+- **Syntax Highlighting** — Tree-sitter grammar for `.bfrg-view` files (inspect output)
+- **Slash Command** `/binforge` — interactive archive inspection:
+  ```
+  /binforge path/to/archive.bfrg [--table] [--key <hex>]
+  ```
+  - File picker autocomplete for `.bfrg`/`.bfrg-view` files in workspace
+  - `--table` — full CSV-style records table
+  - `--kv` (default) — Key-Value pairs
+  - `--key <hex>` — 64-char AES-256-GCM key
+- **Auto LSP Download** — fetches matching `binforge-lsp` binary from GitHub Releases on first run
+- **Output Panels** — beautiful sections: Overview, HEADER, DATA (KEY-VALUE), RECORDS TABLE, SCHEMAS with navigation and highlighting
+
+### Settings
+```json
+{
+  "lsp.binforge-lsp.binary.path": "auto",  // or explicit path
+  "languages.binforge-view.extensions": ["bfrg-view"]
+}
+```
+
+---
+
+## Performance (5,000 Records Benchmark)
+
+| Operation | JSON | BinForge (Struct) | Speedup |
+|-----------|------|-------------------|---------|
+| 100 point writes | 2.2 s | 15 ms | **146×** |
+| 100 point reads (mmap) | 1.1 s | 1.8 ms | **600×** |
+| Full DB read (parallel mmap) | 11 ms | 7 ms | **1.5×** |
+| Disk size (5K records) | 828 KB | 512 KB | **38% smaller** |
+
+*Median of 3 runs, `--release` build, typed primitives (`Record.u16()` etc.).*

@@ -4,7 +4,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-#[cfg(debug_assertions)]
 use log::debug;
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -21,6 +20,7 @@ type PreparedEntry = (String, ValueType, Vec<u8>, OptionsMask, EntryOptions);
 pub type RawEntry<'a> = (&'a str, ValueType, Cow<'a, [u8]>);
 
 const SHIFT_BUF_SIZE: usize = 256 * 1024;
+const INITIAL_BATCH_BUF_SIZE: usize = 64 * 1024;
 
 fn generate_global_nonce(
     flags: &HeadFlags,
@@ -48,7 +48,6 @@ impl BinForge<File> {
         flags: HeadFlags,
         cipher_key: Option<[u8; 32]>,
     ) -> BFResult<Self> {
-        #[cfg(debug_assertions)]
         debug!(
             "Creating BinForge file at {:?} (struct_mode={}, global_compress={}, global_encrypt={}, global_hash={})",
             path.as_ref(),
@@ -85,7 +84,6 @@ impl BinForge<File> {
     }
 
     pub fn open_file<P: AsRef<Path>>(path: P, cipher_key: Option<[u8; 32]>) -> BFResult<Self> {
-        #[cfg(debug_assertions)]
         debug!("Opening BinForge file RW at {:?}", path.as_ref());
 
         let file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -96,7 +94,6 @@ impl BinForge<File> {
     pub fn truncate_to_table(&mut self) -> BFResult<()> {
         self.flush()?;
         let final_len = self.head.table_offset + self.head.table_size;
-        #[cfg(debug_assertions)]
         debug!("Truncating archive file to {final_len} bytes");
         self.stream.set_len(final_len)?;
         Ok(())
@@ -106,7 +103,6 @@ impl BinForge<File> {
 impl BinForge<Cursor<Mmap>> {
     /// Opens an existing archive via a read-only memory-mapped file (zero-copy).
     pub fn open_mmap<P: AsRef<Path>>(path: P, cipher_key: Option<[u8; 32]>) -> BFResult<Self> {
-        #[cfg(debug_assertions)]
         debug!("Opening BinForge file via mmap at {:?}", path.as_ref());
 
         let file = File::open(path)?;
@@ -148,7 +144,6 @@ impl BinForge<Cursor<Mmap>> {
         let slice: &[u8] = self.stream.get_ref().as_ref();
         let cipher_key = self.cipher_key.as_ref();
 
-        #[cfg(debug_assertions)]
         debug!(
             "Parallel mmap get_all started for {} records",
             self.table.records.len()
@@ -188,7 +183,6 @@ impl BinForge<Cursor<Mmap>> {
             out.insert(k, v);
         }
 
-        #[cfg(debug_assertions)]
         debug!("Parallel mmap get_all completed ({} records)", out.len());
 
         Ok(out)
@@ -204,7 +198,6 @@ impl BinForge<Cursor<Mmap>> {
         let slice: &[u8] = self.stream.get_ref().as_ref();
         let cipher_key = self.cipher_key.as_ref();
 
-        #[cfg(debug_assertions)]
         debug!("Parallel mmap get_many started for {} keys", key_list.len());
 
         let items: Vec<BFResult<(String, Value)>> = key_list
@@ -265,7 +258,6 @@ impl<S: Read + Seek> BinForge<S> {
             cipher_key.as_ref(),
         )?;
 
-        #[cfg(debug_assertions)]
         debug!(
             "Opened archive: {} records, {} schemas, table_offset={}, table_size={}",
             table.records.len(),
@@ -354,12 +346,12 @@ impl<S: Read + Seek> BinForge<S> {
             .stored_size
             .ok_or_else(|| BinForgeError::InvalidData("Missing stored_size in record".into()))?;
 
-        #[cfg(debug_assertions)]
         debug!(
             "Reading raw key='{key}' type={} offset={} size={}",
             record.val_type, record.offset, stored_size
         );
 
+        // Pre-allocate buffer to avoid repeated allocation in hot path
         let mut buf = vec![0u8; stored_size as usize];
         self.stream.seek(SeekFrom::Start(record.offset))?;
         self.stream.read_exact(&mut buf)?;
@@ -743,7 +735,6 @@ impl<S: Read + Write + Seek> BinForge<S> {
             };
             let new_width = updated.index_width();
 
-            #[cfg(debug_assertions)]
             debug!(
                 "Updating StructSchema '{}' (id={}): old_width={:?}, new_width={:?}",
                 name, existing.id, old_width, new_width
@@ -767,7 +758,6 @@ impl<S: Read + Write + Seek> BinForge<S> {
             field_capacity,
         };
 
-        #[cfg(debug_assertions)]
         debug!(
             "Registered StructSchema '{}' id={} fields={} capacity={:?} width={:?}",
             schema.name,
@@ -792,7 +782,6 @@ impl<S: Read + Write + Seek> BinForge<S> {
             .map(|(k, _)| k.clone())
             .collect();
 
-        #[cfg(debug_assertions)]
         debug!(
             "Re-encoding {} struct records for schema_id={}",
             keys.len(),
@@ -834,7 +823,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
                 inline_value: Some(val),
             })
         } else {
-            let mut raw = Vec::new();
+            let mut raw = Vec::with_capacity(256);
             val.write_to(&mut raw, opts.capacity.map(u128::from))?;
             let (data, mask) = pack_entry(&raw, opts, cipher_key)?;
             Ok(PackedField {
@@ -1145,6 +1134,9 @@ impl<S: Read + Write + Seek> BinForge<S> {
         self.set_inner(key, val.into(), opts)
     }
 
+    /// Batch-write many entries with minimal syscalls.
+    /// New records are coalesced into a single contiguous buffer and written in one `write_all`.
+    /// Existing records are updated in-place where possible.
     pub fn set_many<I, K, E>(&mut self, entries: I, default_opts: EntryOptions) -> BFResult<()>
     where
         I: IntoIterator<Item = (K, E)>,
@@ -1155,6 +1147,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
         let (lower, _) = iter.size_hint();
         let mut items = Vec::with_capacity(lower);
 
+        // Phase 1: Collect and compact all entries (single pass, minimal allocations)
         for (k, e) in iter {
             let key_str = k.as_ref().to_string();
             let entry = e.into();
@@ -1168,17 +1161,25 @@ impl<S: Read + Write + Seek> BinForge<S> {
             return Ok(());
         }
 
-        #[cfg(debug_assertions)]
         debug!("Parallel set_many encoding {} entries", items.len());
 
         let cipher_key = self.cipher_key.as_ref();
 
-        let prepared: Vec<BFResult<PreparedEntry>> = if items.len() >= 256 {
+        // Phase 2: Parallel encode (compression/encryption) using rayon
+        let prepared: Vec<BFResult<PreparedEntry>> = if items.len() >= 128 {
             items
                 .into_par_iter()
                 .map(|(key, val, opts)| {
                     let val_type = val.val_type();
-                    let mut raw = Vec::with_capacity(64);
+                    // Pre-allocate with reasonable estimate based on value type
+                    let initial_cap = match val_type {
+                        ValueType::Str | ValueType::Bytes | ValueType::File => 1024,
+                        ValueType::Array | ValueType::DynamicArray => 512,
+                        ValueType::Map => 256,
+                        ValueType::Struct => 128,
+                        _ => 128,
+                    };
+                    let mut raw = Vec::with_capacity(initial_cap);
                     val.write_to(&mut raw, opts.capacity.map(u128::from))?;
                     let (packed, mask) = pack_entry(&raw, &opts, cipher_key)?;
                     Ok((key, val_type, packed, mask, opts))
@@ -1189,7 +1190,14 @@ impl<S: Read + Write + Seek> BinForge<S> {
                 .into_iter()
                 .map(|(key, val, opts)| {
                     let val_type = val.val_type();
-                    let mut raw = Vec::with_capacity(64);
+                    let initial_cap = match val_type {
+                        ValueType::Str | ValueType::Bytes | ValueType::File => 1024,
+                        ValueType::Array | ValueType::DynamicArray => 512,
+                        ValueType::Map => 256,
+                        ValueType::Struct => 128,
+                        _ => 128,
+                    };
+                    let mut raw = Vec::with_capacity(initial_cap);
                     val.write_to(&mut raw, opts.capacity.map(u128::from))?;
                     let (packed, mask) = pack_entry(&raw, &opts, cipher_key)?;
                     Ok((key, val_type, packed, mask, opts))
@@ -1197,8 +1205,8 @@ impl<S: Read + Write + Seek> BinForge<S> {
                 .collect()
         };
 
-        // Coalesce all brand-new records into a single contiguous write syscall
-        let mut batch_buf: Vec<u8> = Vec::new();
+        // Phase 3: Coalesce all brand-new records into a single contiguous write
+        let mut batch_buf: Vec<u8> = Vec::with_capacity(INITIAL_BATCH_BUF_SIZE);
         let mut batch_start_offset = self.head.table_offset;
 
         for item in prepared {
@@ -1223,6 +1231,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
                 );
                 self.dirty = true;
             } else {
+                // Flush any pending batch before handling an update
                 if !batch_buf.is_empty() {
                     self.stream.seek(SeekFrom::Start(batch_start_offset))?;
                     self.stream.write_all(&batch_buf)?;
@@ -1234,6 +1243,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
             }
         }
 
+        // Flush remaining batch
         if !batch_buf.is_empty() {
             self.stream.seek(SeekFrom::Start(batch_start_offset))?;
             self.stream.write_all(&batch_buf)?;
@@ -1303,7 +1313,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
             .map(|(path, full_key, file_opts)| {
                 let bytes = std::fs::read(&path)?;
                 let val = Value::File(bytes);
-                let mut raw = Vec::new();
+                let mut raw = Vec::with_capacity(4096);
                 val.write_to(&mut raw, file_opts.capacity.map(u128::from))?;
                 let (packed, mask) = pack_entry(&raw, &file_opts, cipher_key)?;
                 Ok((full_key, ValueType::File, packed, mask, file_opts))
@@ -1323,7 +1333,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
     fn set_inner(&mut self, key: &str, val: Value, opts: EntryOptions) -> BFResult<()> {
         let resolved = self.resolve_options(key, &opts);
         let compacted = self.compact_value(val)?;
-        let mut raw = Vec::with_capacity(64);
+        let mut raw = Vec::with_capacity(512);
         compacted.write_to(&mut raw, resolved.capacity.map(u128::from))?;
         let (packed, mask) = pack_entry(&raw, &resolved, self.cipher_key.as_ref())?;
         self.write_prepared(key, compacted.val_type(), packed, mask, &resolved)
@@ -1366,7 +1376,6 @@ impl<S: Read + Write + Seek> BinForge<S> {
             (end, new_slot)
         };
 
-        #[cfg(debug_assertions)]
         debug!(
             "Write record key='{key}' type={val_type} offset={offset} packed_len={} slot={target_slot}",
             packed.len()
@@ -1522,6 +1531,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
                 generate_global_nonce(&self.head.flags, self.cipher_key.as_ref())?;
         }
 
+        // Serialize table into a single buffer to minimize syscalls
         let mut table_buf = Vec::new();
         self.table.write_with_global_ops(
             &mut table_buf,
@@ -1533,6 +1543,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
             self.cipher_key.as_ref(),
         )?;
 
+        // Write table data + header in minimal operations
         self.stream.seek(SeekFrom::Start(self.head.table_offset))?;
         self.stream.write_all(&table_buf)?;
 
@@ -1543,7 +1554,6 @@ impl<S: Read + Write + Seek> BinForge<S> {
         self.stream.flush()?;
         self.dirty = false;
 
-        #[cfg(debug_assertions)]
         debug!(
             "Flushed TOC: table_offset={}, table_size={}, records={}",
             self.head.table_offset,
@@ -1683,5 +1693,318 @@ impl<S: Read + Seek> Drop for BinForge<S> {
         if let Some(flush) = self.flush_fn {
             let _ = flush(self);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Cursor;
+
+    fn mem_archive(key: Option<[u8; 32]>) -> BinForge<Cursor<Vec<u8>>> {
+        BinForge::create(Cursor::new(Vec::new()), HeadFlags::default(), key).unwrap()
+    }
+
+    #[test]
+    fn test_set_and_get_primitives() {
+        let mut bf = mem_archive(None);
+        bf.set("i32_val", 42i32).unwrap();
+        bf.set("f64_val", std::f64::consts::PI).unwrap();
+        bf.set("bool_val", true).unwrap();
+        bf.set("str_val", "hello").unwrap();
+        bf.flush().unwrap();
+
+        assert_eq!(bf.get::<i32>("i32_val").unwrap(), 42);
+        assert!((bf.get::<f64>("f64_val").unwrap() - std::f64::consts::PI).abs() < f64::EPSILON);
+        assert!(bf.get::<bool>("bool_val").unwrap());
+        assert_eq!(bf.get::<String>("str_val").unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_set_and_get_bytes() {
+        let mut bf = mem_archive(None);
+        let data = vec![1u8, 2, 3, 4, 5];
+        bf.set("bytes", data.clone()).unwrap();
+        bf.flush().unwrap();
+        assert_eq!(bf.get::<Vec<u8>>("bytes").unwrap(), data);
+    }
+
+    #[test]
+    fn test_set_many_basic() {
+        let mut bf = mem_archive(None);
+        bf.set_many(
+            [("a", Entry::from(1i32)), ("b", Entry::from(2i32))],
+            EntryOptions::default(),
+        )
+        .unwrap();
+        bf.flush().unwrap();
+        assert_eq!(bf.get::<i32>("a").unwrap(), 1);
+        assert_eq!(bf.get::<i32>("b").unwrap(), 2);
+    }
+
+    #[test]
+    fn test_set_many_with_compression() {
+        let mut bf = mem_archive(None);
+        let payload = "x".repeat(1000);
+        bf.set_many(
+            [("big", Entry::new(payload.clone()).compress())],
+            EntryOptions::default(),
+        )
+        .unwrap();
+        bf.flush().unwrap();
+        assert_eq!(bf.get::<String>("big").unwrap(), payload);
+    }
+
+    #[test]
+    fn test_set_many_with_encryption() {
+        let key = [0x42u8; 32];
+        let mut bf = mem_archive(Some(key));
+        bf.set_many(
+            [("secret", Entry::from("top_secret").encrypt())],
+            EntryOptions::default(),
+        )
+        .unwrap();
+        bf.flush().unwrap();
+        assert_eq!(bf.get::<String>("secret").unwrap(), "top_secret");
+    }
+
+    #[test]
+    fn test_set_many_with_hash() {
+        let mut bf = mem_archive(None);
+        bf.set_many(
+            [("hashed", Entry::from("data").hash())],
+            EntryOptions::default(),
+        )
+        .unwrap();
+        bf.flush().unwrap();
+        assert!(bf.verify("hashed").unwrap());
+        assert_eq!(bf.get::<String>("hashed").unwrap(), "data");
+    }
+
+    #[test]
+    fn test_contains_and_len() {
+        let mut bf = mem_archive(None);
+        assert!(bf.is_empty());
+        assert_eq!(bf.len(), 0);
+
+        bf.set("a", 1i32).unwrap();
+        bf.set("b", 2i32).unwrap();
+        assert!(!bf.is_empty());
+        assert_eq!(bf.len(), 2);
+        assert!(bf.contains("a"));
+        assert!(bf.contains("b"));
+        assert!(!bf.contains("c"));
+    }
+
+    #[test]
+    fn test_remove() {
+        let mut bf = mem_archive(None);
+        bf.set("a", 1i32).unwrap();
+        assert!(bf.remove("a").unwrap());
+        assert!(!bf.remove("a").unwrap());
+        assert!(!bf.contains("a"));
+    }
+
+    #[test]
+    fn test_reopen_from_stream() {
+        let mut buf = Vec::new();
+        {
+            let mut bf =
+                BinForge::create(Cursor::new(&mut buf), HeadFlags::default(), None).unwrap();
+            bf.set("version", 42u32).unwrap();
+            bf.set("title", "Test").unwrap();
+        }
+
+        let mut reopened = BinForge::open(Cursor::new(buf), None).unwrap();
+        assert_eq!(reopened.get::<u32>("version").unwrap(), 42);
+        assert_eq!(reopened.get::<String>("title").unwrap(), "Test");
+    }
+
+    #[test]
+    fn test_compress_encrypt_roundtrip() {
+        let key = [0x42u8; 32];
+        let mut bf = mem_archive(Some(key));
+        let payload = "repeat_me_12345_".repeat(100);
+
+        bf.set_with(
+            "secret",
+            payload.as_str(),
+            EntryOptions::new().compress().encrypt().hash(),
+        )
+        .unwrap();
+        bf.flush().unwrap();
+
+        assert_eq!(bf.get::<String>("secret").unwrap(), payload);
+        assert!(bf.verify("secret").unwrap());
+        assert!(bf.verify_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_wrong_key_fails() {
+        let key = [0x42u8; 32];
+        let wrong_key = [0x99u8; 32];
+        let mut buf = Vec::new();
+        {
+            let mut bf =
+                BinForge::create(Cursor::new(&mut buf), HeadFlags::default(), Some(key)).unwrap();
+            bf.set_with("secret", "top_secret", EntryOptions::new().encrypt())
+                .unwrap();
+        }
+        let mut bad_bf = BinForge::open(Cursor::new(buf), Some(wrong_key)).unwrap();
+        assert!(matches!(
+            bad_bf.get::<String>("secret"),
+            Err(BinForgeError::Crypto)
+        ));
+    }
+
+    #[test]
+    fn test_global_compress_and_seal() {
+        let flags = HeadFlags {
+            global_compress: true,
+            has_global_hash: true,
+            ..HeadFlags::default()
+        };
+
+        let mut buf = Vec::new();
+        {
+            let mut bf = BinForge::create(Cursor::new(&mut buf), flags, None).unwrap();
+            bf.set("a", 1i32).unwrap();
+            bf.set("b", "hello").unwrap();
+            bf.seal().unwrap();
+        }
+
+        let mut reopened = BinForge::open(Cursor::new(buf), None).unwrap();
+        assert!(reopened.is_global_compress());
+        assert!(reopened.has_global_hash());
+        assert!(reopened.verify_global_hash().unwrap());
+        assert_eq!(reopened.get::<i32>("a").unwrap(), 1);
+        assert_eq!(reopened.get::<String>("b").unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_struct_mode_basic() {
+        let mut buf = Vec::new();
+        {
+            let mut bf =
+                BinForge::create(Cursor::new(&mut buf), HeadFlags::default(), None).unwrap();
+            bf.register_struct("Player", ["id", "name", "hp"]).unwrap();
+
+            let mut p = HashMap::new();
+            p.insert("id", Value::U32(1));
+            p.insert("name", Value::Str("Hero".into()));
+            p.insert("hp", Value::I32(100));
+            bf.set("player_1", p).unwrap();
+        }
+
+        let mut reopened = BinForge::open(Cursor::new(buf), None).unwrap();
+        assert!(reopened.is_struct_mode());
+        assert_eq!(reopened.schemas().len(), 1);
+
+        let loaded: HashMap<String, Value> = reopened.get("player_1").unwrap();
+        assert_eq!(loaded["name"], Value::Str("Hero".into()));
+        assert_eq!(loaded["hp"], Value::I32(100));
+    }
+
+    #[test]
+    fn test_file_and_dir_roundtrip() {
+        let base = std::env::temp_dir().join(format!("binforge_test_{}", std::process::id()));
+        let src_dir = base.join("src_assets");
+        let out_dir = base.join("out_assets");
+        let archive_path = base.join("test.bfrg");
+
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::write(src_dir.join("readme.txt"), b"hello binforge").unwrap();
+        std::fs::write(src_dir.join("sub/data.bin"), [10u8, 20, 30, 40]).unwrap();
+
+        {
+            let mut bf = BinForge::create_file(&archive_path, HeadFlags::default(), None).unwrap();
+            bf.set_dir("assets", &src_dir, EntryOptions::new().compress())
+                .unwrap();
+            bf.extract_dir("assets", &out_dir).unwrap();
+        }
+
+        assert_eq!(
+            std::fs::read(out_dir.join("readme.txt")).unwrap(),
+            b"hello binforge"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("sub/data.bin")).unwrap(),
+            vec![10u8, 20, 30, 40]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_open_mmap_readonly() {
+        let path = std::env::temp_dir().join(format!("binforge_mmap_{}.bfrg", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let mut bf = BinForge::create_file(&path, HeadFlags::default(), None).unwrap();
+            bf.set("score", 9001u64).unwrap();
+        }
+
+        let mut mmap_bf = BinForge::open_mmap(&path, None).unwrap();
+        assert_eq!(mmap_bf.get::<u64>("score").unwrap(), 9001);
+        assert!(!mmap_bf.mmap_slice().is_empty());
+
+        drop(mmap_bf);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_compact_preserves_data() {
+        let mut bf = mem_archive(None);
+        bf.set("a", "short").unwrap();
+        bf.set("b", "keep_me").unwrap();
+        bf.set("c", "delete_me").unwrap();
+
+        bf.set_with("a", "much_longer_value", EntryOptions::new().append_only())
+            .unwrap();
+        bf.remove("c").unwrap();
+        bf.compact().unwrap();
+
+        assert_eq!(bf.get::<String>("a").unwrap(), "much_longer_value");
+        assert_eq!(bf.get::<String>("b").unwrap(), "keep_me");
+        assert!(matches!(
+            bf.get::<String>("c"),
+            Err(BinForgeError::KeyNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_get_all_seq_returns_all_entries() {
+        let mut bf = mem_archive(None);
+        bf.set("a", 1i32).unwrap();
+        bf.set("b", 2i32).unwrap();
+        bf.set("c", 3i32).unwrap();
+        bf.flush().unwrap();
+
+        let all = bf.get_all_seq().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all["a"], Value::I32(1));
+        assert_eq!(all["b"], Value::I32(2));
+        assert_eq!(all["c"], Value::I32(3));
+    }
+
+    #[test]
+    fn test_custom_magic() {
+        let mut buf = Vec::new();
+        {
+            let mut bf = BinForge::create_with_magic(
+                Cursor::new(&mut buf),
+                HeadFlags::default(),
+                None,
+                Some(*b"MYCF"),
+            )
+            .unwrap();
+            bf.set("a", 1i32).unwrap();
+        }
+
+        let reopened = BinForge::open(Cursor::new(buf), None).unwrap();
+        assert_eq!(reopened.custom_magic(), Some(b"MYCF"));
     }
 }

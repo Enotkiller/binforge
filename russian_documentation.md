@@ -8,6 +8,8 @@
 5. [Руководство по Rust API](#руководство-по-rust-api)
 6. [Руководство по Python API](#руководство-по-python-api)
 7. [Параллельное zero-copy чтение через `mmap`](#параллельное-zero-copy-чтение-через-mmap)
+8. [Language Server (LSP) и интеграция с редакторами](#language-server-lsp-и-интеграция-с-редакторами)
+9. [Zed Editor Extension](#zed-editor-extension)
 
 ---
 
@@ -30,10 +32,10 @@
 ### Struct Mode
 - Схемный режим хранения: имена полей регистрируются один раз в таблице оглавления (`StructSchema`), а внутри записей заменяются на компактные числовые индексы полей.
 - **Динамическая разрядность индексов полей**: BinForge автоматически выбирает минимальный целочисленный тип для кодирования индексов полей схемы:
-  - `<= 255` полей $\rightarrow$ `u8` (1 байт на индекс поля)
-  - `<= 65 535` полей $\rightarrow$ `u16` (2 байта)
-  - `<= 4 294 967 295` полей $\rightarrow$ `u32` (4 байта)
-  - `> 4 294 967 295` полей $\rightarrow$ `u64` (8 байт)
+  - `<= 255` полей → `u8` (1 байт на индекс поля)
+  - `<= 65 535` полей → `u16` (2 байта)
+  - `<= 4 294 967 295` полей → `u32` (4 байта)
+  - `> 4 294 967 295` полей → `u64` (8 байт)
 - **`field_capacity` для схемы**: позволяет заранее зарезервировать более широкую разрядность индекса (например, `field_capacity = 256` сразу выделяет 2 байта `u16`, даже если сейчас в структуре 5 полей). Если при обновлении схемы количество полей превышает текущую разрядность без запаса, BinForge автоматически повышает разрядность и перекодирует существующие записи этой схемы.
 - **Inline-поля без лишних заголовков**: если у поля нет индивидуальных опций `compress`, `encrypt`, `hash` или `capacity`, его значение пишется сразу после числового индекса и байта типа — без 10-байтового заголовка `OptionsMask` и `stored_size`.
 
@@ -276,3 +278,101 @@ with BinForge.open("data.bfrg", cipher_key=key) as db:
   - `ro["key"]` / `ro.get("key", default=None)` — чтение одного ключа.
   - `ro.get_all()` — возвращает `dict[str, Any]`, параллельно декодированный в Rust через `rayon`.
   - `ro.get_many(["k1", "k2"])` — возвращает `dict[str, Any]` для указанных ключей в параллельном режиме.
+
+---
+
+## Language Server (LSP) и интеграция с редакторами
+
+### `binforge-lsp` — автономный LSP-сервер
+
+`binforge-lsp` — это отдельный бинарник, реализующий Language Server Protocol для работы с `.bfrg` архивами в любом LSP-совместимом редакторе (VS Code, Neovim, Helix, Emacs, Zed и др.).
+
+#### Сборка
+```bash
+cargo build --package binforge-lsp --release
+# Бинарник: target/release/binforge-lsp (или .exe на Windows)
+```
+
+#### CLI-режим (без редактора)
+```bash
+# Базовый осмотр архива (Key-Value режим)
+binforge-lsp inspect archive.bfrg
+
+# Режим полной таблицы (CSV-стиль)
+binforge-lsp inspect archive.bfrg --mode table
+
+# Расшифровка зашифрованного архива
+binforge-lsp inspect archive.bfrg --key <64-символьный_hex>
+
+# Сохранение отчёта в .bfrg-view файл
+binforge-lsp inspect archive.bfrg --out report.bfrg-view
+
+# Сохранение и открытие в Zed
+binforge-lsp inspect archive.bfrg --out report.bfrg-view --open
+```
+
+#### Возможности LSP
+- **Hover** — наведение на ключ/поле показывает тип, размер, флаги сжатия/шифрования, хеш
+- **Go to Definition** — переход к определению схемы структуры
+- **Document Symbols** —outline схем и записей в архиве
+- **Diagnostics** — проверка целостности (hash, global_hash), предупреждения о зашифрованных записях без ключа
+- **Code Lens** — быстрые действия: verify, extract, decrypt
+
+#### Конфигурация (VS Code / Neovim / Zed)
+```json
+{
+  "lsp.binforge-lsp.binary.path": "/path/to/binforge-lsp",
+  "lsp.binforge-lsp.settings": {
+    "cipher_key": "optional_default_64_hex_chars"
+  }
+}
+```
+
+---
+
+## Zed Editor Extension
+
+Нативное расширение для редактора Zed с полной интеграцией.
+
+### Установка
+1. **Из маркетплейса Zed** — поиск "BinForge" в Extensions.
+2. **Из исходников**:
+   ```bash
+   cd zed-extension
+   cargo build --target wasm32-wasip1 --release
+   # Файл: target/wasm32-wasip1/release/binforge.wasm
+   ```
+
+### Возможности
+- **Syntax Highlighting** — Tree-sitter грамматика для `.bfrg-view` файлов (вывод `inspect`)
+- **Slash-команда** `/binforge` — интерактивный осмотр архивов:
+  ```
+  /binforge path/to/archive.bfrg [--table] [--key <hex>]
+  ```
+  - Автодополнение путей к `.bfrg` файлам в workspace
+  - Режим `--table` — полная CSV-таблица записей
+  - Режим `--kv` (по умолчанию) — Key-Value пары
+  - `--key <hex>` — 64-символьный AES-256-GCM ключ
+- **Автоскачивание LSP** — при первом запуске скачивает подходящий `binforge-lsp` бинарник с GitHub Releases
+- **Панели вывода** — красивые секции: Overview, HEADER, DATA (KEY-VALUE), RECORDS TABLE, SCHEMAS с навигацией и подсветкой
+
+### Настройки
+```json
+{
+  "lsp.binforge-lsp.binary.path": "auto",  // или явный путь
+  "languages.binforge-view.extensions": ["bfrg-view"]
+}
+```
+
+---
+
+## Производительность ( Бенчмарк 5 000 записей )
+
+| Операция | JSON | BinForge (Struct) | Ускорение |
+|----------|------|-------------------|-----------|
+| 100 точечных записей | 2.2 с | 15 мс | **146×** |
+| 100 точечных чтений (mmap) | 1.1 с | 1.8 мс | **600×** |
+| Полное чтение БД (parallel mmap) | 11 мс | 7 мс | **1.5×** |
+| Размер на диске (5K записей) | 828 KB | 512 KB | **38% меньше** |
+
+*Медиана из 3 запусков, `--release` сборка, типизированные примитивы (`Record.u16()` и т.д.).*

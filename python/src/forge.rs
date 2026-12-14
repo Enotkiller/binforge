@@ -51,6 +51,7 @@ pub struct PyBinForge {
     engine: Engine,
     field_types: HashMap<(u16, String), ValueType>,
     class_schemas: HashMap<usize, CachedClassSchema>,
+    schema_by_field_hash: HashMap<u64, u16>,
     cipher_key: Option<[u8; 32]>,
     struct_mode: bool,
     compact_ints: bool,
@@ -140,18 +141,31 @@ impl PyBinForge {
             if let Some(pairs) = extracted_pairs
                 && let Engine::ReadWrite(bf) = &self.engine
             {
-                let matched_schema = bf.schemas().values().find_map(|schema| {
-                    if schema.fields.len() == pairs.len()
-                        && schema
-                            .fields
-                            .iter()
-                            .all(|f| pairs.iter().any(|(k, _)| k == f))
-                    {
-                        Some((schema.id, schema.name.clone()))
-                    } else {
-                        None
-                    }
-                });
+                // Fast path: hash the field names and look up schema directly
+                let mut field_names: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+                field_names.sort();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                use std::hash::{Hash, Hasher};
+                field_names.hash(&mut hasher);
+                let field_hash = hasher.finish();
+
+                let matched_schema =
+                    self.schema_by_field_hash
+                        .get(&field_hash)
+                        .and_then(|&schema_id| {
+                            bf.schemas().get(&schema_id).and_then(|schema| {
+                                if schema.fields.len() == pairs.len()
+                                    && schema
+                                        .fields
+                                        .iter()
+                                        .all(|f| pairs.iter().any(|(k, _)| k == f))
+                                {
+                                    Some((schema_id, schema.name.clone()))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
 
                 if let Some((schema_id, schema_name)) = matched_schema {
                     let mut fields = Vec::with_capacity(pairs.len());
@@ -326,6 +340,7 @@ impl PyBinForge {
             engine: Engine::ReadWrite(bf),
             field_types: HashMap::new(),
             class_schemas: HashMap::new(),
+            schema_by_field_hash: HashMap::new(),
             cipher_key: key,
             struct_mode,
             compact_ints,
@@ -342,6 +357,7 @@ impl PyBinForge {
             engine: Engine::ReadWrite(bf),
             field_types: HashMap::new(),
             class_schemas: HashMap::new(),
+            schema_by_field_hash: HashMap::new(),
             cipher_key: key,
             struct_mode,
             compact_ints,
@@ -358,6 +374,7 @@ impl PyBinForge {
             engine: Engine::ReadOnlyMmap(bf),
             field_types: HashMap::new(),
             class_schemas: HashMap::new(),
+            schema_by_field_hash: HashMap::new(),
             cipher_key: key,
             struct_mode,
             compact_ints: false,
@@ -481,6 +498,7 @@ impl PyBinForge {
             .collect();
 
         let paired: Vec<(String, EntryOptions)> = field_names
+            .clone()
             .into_iter()
             .map(|f| {
                 let opts = opts_map.remove(&f).unwrap_or_default();
@@ -507,6 +525,14 @@ impl PyBinForge {
         for (fname, vtype) in typed_map {
             self.field_types.insert((sid, fname), vtype);
         }
+
+        // Compute hash of sorted field names for fast dict lookup
+        let mut sorted_fields = field_names.clone();
+        sorted_fields.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        sorted_fields.hash(&mut hasher);
+        self.schema_by_field_hash.insert(hasher.finish(), sid);
 
         Ok(sid)
     }
