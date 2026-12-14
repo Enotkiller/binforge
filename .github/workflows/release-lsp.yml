@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  # Ручной запуск: собирает бинарники и кладёт в artifacts, но не в релиз
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -22,12 +24,14 @@ jobs:
             bin: binforge-lsp.exe
             asset: binforge-lsp-x86_64-pc-windows-msvc.zip
             archive: zip
+            zig: false
           # Windows ARM64 (cross-compile on windows-latest)
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             bin: binforge-lsp.exe
             asset: binforge-lsp-aarch64-pc-windows-msvc.zip
             archive: zip
+            zig: false
 
           # Linux x86_64 glibc (native)
           - os: ubuntu-latest
@@ -35,38 +39,44 @@ jobs:
             bin: binforge-lsp
             asset: binforge-lsp-x86_64-unknown-linux-gnu.tar.gz
             archive: tar
-          # Linux aarch64 glibc (cross-compile via installed toolchain)
+            zig: false
+          # Linux aarch64 glibc (cargo-zigbuild)
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             bin: binforge-lsp
             asset: binforge-lsp-aarch64-unknown-linux-gnu.tar.gz
             archive: tar
+            zig: true
 
-          # Linux x86_64 musl (cross-compile via installed toolchain)
+          # Linux x86_64 musl (cargo-zigbuild)
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             bin: binforge-lsp
             asset: binforge-lsp-x86_64-unknown-linux-musl.tar.gz
             archive: tar
-          # Linux aarch64 musl (cross-compile via installed toolchain)
+            zig: true
+          # Linux aarch64 musl (cargo-zigbuild)
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             bin: binforge-lsp
             asset: binforge-lsp-aarch64-unknown-linux-musl.tar.gz
             archive: tar
+            zig: true
 
-          # macOS x86_64 (native)
+          # macOS x86_64 (cross-compile on arm64 runner, Xcode SDK умеет оба)
           - os: macos-latest
             target: x86_64-apple-darwin
             bin: binforge-lsp
             asset: binforge-lsp-x86_64-apple-darwin.tar.gz
             archive: tar
+            zig: false
           # macOS aarch64 (native)
           - os: macos-latest
             target: aarch64-apple-darwin
             bin: binforge-lsp
             asset: binforge-lsp-aarch64-apple-darwin.tar.gz
             archive: tar
+            zig: false
 
     steps:
       - name: Checkout repository
@@ -77,20 +87,18 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # Install cross-compilation toolchains for Linux targets (Ubuntu only)
-      - name: Install cross-compilation toolchains (Linux)
-        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
-          # For aarch64-musl, create symlinks
-          if [ "${{ matrix.target }}" == "aarch64-unknown-linux-musl" ]; then
-            sudo ln -sf /usr/bin/aarch64-linux-gnu-gcc /usr/bin/aarch64-linux-musl-gcc 2>/dev/null || true
-            sudo ln -sf /usr/bin/aarch64-linux-gnu-g++ /usr/bin/aarch64-linux-musl-g++ 2>/dev/null || true
-          fi
+      # zig выступает кросс-линкером для Linux-таргетов: никаких apt-пакетов и симлинков
+      - name: Install cargo-zigbuild
+        if: matrix.zig
+        run: pip3 install cargo-zigbuild
+
+      - name: Build binforge-lsp (release, zigbuild)
+        if: matrix.zig
+        run: cargo zigbuild --release --locked -p binforge-lsp --target ${{ matrix.target }}
 
       - name: Build binforge-lsp (release)
-        run: cargo build --release -p binforge-lsp --target ${{ matrix.target }}
+        if: ${{ !matrix.zig }}
+        run: cargo build --release --locked -p binforge-lsp --target ${{ matrix.target }}
 
       - name: Package Windows ZIP
         if: matrix.archive == 'zip'
@@ -107,7 +115,14 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           tar -czf "${{ matrix.asset }}" -C dist "${{ matrix.bin }}"
 
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
       - name: Upload asset to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ matrix.asset }}

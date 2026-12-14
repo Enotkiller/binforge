@@ -1,17 +1,18 @@
 name: Release
 
 on:
-  release:
-    types: [published]
   push:
     tags:
       - "v*"
+  # Ручной запуск: собирает всё, но НЕ публикует (publish-шаги проверяют, что это тег)
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   publish-crate:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,69 +22,40 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN_DERIVE || secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --package binforge-derive --locked
       - name: Wait for crates.io index propagation
-        run: sleep 20
+        run: sleep 30
       - name: Publish binforge to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --package binforge --locked
 
   build-wheels:
+    name: Wheels (${{ matrix.target }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64 (native)
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            python: "3.12"
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            python: "3.13"
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            python: "3.14"
-          # Linux aarch64 (cross-compile via zigbuild)
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            python: "3.12"
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            python: "3.13"
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            python: "3.14"
-          # Linux x86_64 musl (cross-compile via zigbuild)
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            python: "3.12"
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            python: "3.13"
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            python: "3.14"
-          # Windows x86_64 (native on windows-latest)
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            python: "3.12"
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            python: "3.14"
-          # macOS x86_64 (native on macos-latest)
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            python: "3.12"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            python: "3.14"
-          # macOS aarch64 (native on macos-latest)
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            python: "3.12"
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            python: "3.14"
+          # Linux x86_64 glibc
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, python: "3.12", manylinux: auto }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, python: "3.13", manylinux: auto }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, python: "3.14", manylinux: auto }
+          # Linux aarch64 glibc (кросс-компиляция внутри контейнера maturin-action)
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, python: "3.12", manylinux: auto }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, python: "3.13", manylinux: auto }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, python: "3.14", manylinux: auto }
+          # Linux x86_64 musl
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, python: "3.12", manylinux: musllinux_1_2 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, python: "3.13", manylinux: musllinux_1_2 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, python: "3.14", manylinux: musllinux_1_2 }
+          # Windows x86_64
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, python: "3.12", manylinux: "off" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, python: "3.14", manylinux: "off" }
+          # macOS x86_64 (Intel-раннер, на arm64 setup-python ставит arm64-интерпретатор)
+          - { os: macos-15-intel, target: x86_64-apple-darwin, python: "3.12", manylinux: "off" }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, python: "3.14", manylinux: "off" }
+          # macOS aarch64
+          - { os: macos-latest, target: aarch64-apple-darwin, python: "3.12", manylinux: "off" }
+          - { os: macos-latest, target: aarch64-apple-darwin, python: "3.14", manylinux: "off" }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -93,24 +65,17 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      # Install cross-compilation toolchains for Linux targets (Ubuntu only)
-      - name: Install cross-compilation toolchains (Linux)
-        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
-          # For aarch64-musl, create symlinks
-          if [ "${{ matrix.target }}" == "aarch64-unknown-linux-musl" ]; then
-            sudo ln -sf /usr/bin/aarch64-linux-gnu-gcc /usr/bin/aarch64-linux-musl-gcc 2>/dev/null || true
-            sudo ln -sf /usr/bin/aarch64-linux-gnu-g++ /usr/bin/aarch64-linux-musl-g++ 2>/dev/null || true
-          fi
+      # Шаг с apt-get и симлинками убран: на Linux maturin-action собирает
+      # внутри docker-контейнера, пакеты хоста там недоступны.
 
       - name: Build wheels with maturin
         uses: PyO3/maturin-action@v1
         with:
           working-directory: python
           target: ${{ matrix.target }}
-          args: --release -i python --out ../dist
+          manylinux: ${{ matrix.manylinux }}
+          args: --release -i python${{ matrix.python }} --out ../dist
+
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -129,7 +94,9 @@ jobs:
       - name: Package Zed extension
         run: |
           mkdir -p dist
-          cp target/wasm32-wasip1/release/binforge.wasm dist/
+          ls -la target/wasm32-wasip1/release/*.wasm
+          # cargo заменяет дефисы на подчёркивания: zed-binforge -> zed_binforge.wasm
+          cp target/wasm32-wasip1/release/*.wasm dist/
       - name: Upload Zed extension artifact
         uses: actions/upload-artifact@v4
         with:
@@ -137,6 +104,7 @@ jobs:
           path: dist/*.wasm
 
   release-zed-extension:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-zed-extension]
     runs-on: ubuntu-latest
     permissions:
@@ -153,7 +121,8 @@ jobs:
           files: dist/*.wasm
 
   publish-pypi:
-    needs: [build-wheels, build-zed-extension]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-wheels]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -161,9 +130,9 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: wheels-*
           path: dist
           merge-multiple: true
       - name: Publish to PyPI
