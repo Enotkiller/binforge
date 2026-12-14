@@ -1,7 +1,7 @@
 id = "binforge"
 name = "BinForge Archive Inspector"
 description = "Inspect BinForge (.bfrg and custom magic) binary archives in Key-Value or Full CSV Table mode with decryption support"
-version = "1.0.4"
+version = "1.0.5"
 schema_version = 1
 authors = ["Enotkiller"]
 repository = "https://github.com/Enotkiller/binforge"

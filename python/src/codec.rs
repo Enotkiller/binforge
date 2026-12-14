@@ -348,22 +348,6 @@ pub fn decode_slice_to_py<'py>(
     })
 }
 
-pub fn build_interned_fields<'py>(
-    py: Python<'py>,
-    schemas: &HashMap<u16, StructSchema>,
-) -> HashMap<u16, Vec<Bound<'py, PyString>>> {
-    let mut out = HashMap::with_capacity(schemas.len());
-    for (id, schema) in schemas {
-        let names = schema
-            .fields
-            .iter()
-            .map(|f| PyString::intern(py, f))
-            .collect();
-        out.insert(*id, names);
-    }
-    out
-}
-
 pub fn py_to_value(obj: &Bound<'_, PyAny>, compact_ints: bool) -> PyResult<Value> {
     if obj.is_none() {
         return Ok(Value::Null);

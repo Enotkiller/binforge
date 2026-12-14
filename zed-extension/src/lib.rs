@@ -271,8 +271,8 @@ impl zed::Extension for BinForgeExtension {
             // Файл-пикер: находим .bfrg файлы в workspace
             // Примечание: worktree недоступен здесь, но Zed сам подставит файлы
             completions.push(SlashCommandArgumentCompletion {
-                label: "📁 Выбрать .bfrg файл...".to_string(),
-                new_text: "".to_string(),
+                label: "📁 Путь к .bfrg файлу".to_string(),
+                new_text: "<path/to/file.bfrg>".to_string(),
                 run_command: false,
             });
         }
@@ -355,9 +355,10 @@ impl zed::Extension for BinForgeExtension {
             rel_or_abs_path.clone()
         };
 
-        // Проверяем существование файла
+        // В WASI-песочнице Path::exists() может вернуть false для путей вне корня workspace,
+        // даже если нативный binforge-lsp прочитает файл. Проверяем мягко.
         if !Path::new(&full_path).exists() {
-            return Err(format!("File not found: {}", full_path));
+            eprintln!("Warning: file may not be accessible from WASI sandbox: {full_path}");
         }
 
         let bin_path = self.resolve_binary_path(None, worktree)?;

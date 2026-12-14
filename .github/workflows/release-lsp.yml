@@ -1,18 +1,32 @@
-name: Release binforge-lsp
+name: Release binforge-lsp & Zed Extension
 
 on:
   push:
     tags:
       - "v*"
-  # Ручной запуск: собирает бинарники и кладёт в artifacts, но не в релиз
+  # Ручной запуск: собирает бинарники и WASM в artifacts, но не публикует релиз
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  create-release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+
   build:
     name: Build (${{ matrix.asset }})
+    needs: [create-release]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -113,6 +127,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          chmod +x "dist/${{ matrix.bin }}"
           tar -czf "${{ matrix.asset }}" -C dist "${{ matrix.bin }}"
 
       - name: Upload build artifact
@@ -126,3 +141,43 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ matrix.asset }}
+
+  build-zed-extension:
+    name: Build Zed Extension (WASM)
+    needs: [create-release]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - name: Build Zed extension (WASM)
+        run: cargo build --release --locked --manifest-path zed-extension/Cargo.toml --target wasm32-wasip1
+
+      - name: Package Zed extension
+        run: |
+          mkdir -p dist
+          # Ищем .wasm как в zed-extension/target (если отдельный Cargo.lock), так и в корневом target (если workspace)
+          find target zed-extension/target -path "*/wasm32-wasip1/release/*.wasm" -exec cp {} dist/ \; 2>/dev/null || true
+          if [ -f "zed-extension/extension.toml" ]; then
+            cp zed-extension/extension.toml dist/extension.toml
+          fi
+          ls -la dist/
+
+      - name: Upload Zed extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-extension-wasm
+          path: dist/*
+
+      - name: Upload Zed extension to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: false

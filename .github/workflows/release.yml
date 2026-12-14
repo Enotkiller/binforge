@@ -49,12 +49,15 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, python: "3.14", manylinux: musllinux_1_2 }
           # Windows x86_64
           - { os: windows-latest, target: x86_64-pc-windows-msvc, python: "3.12", manylinux: "off" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, python: "3.13", manylinux: "off" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, python: "3.14", manylinux: "off" }
           # macOS x86_64 (Intel-раннер, на arm64 setup-python ставит arm64-интерпретатор)
           - { os: macos-15-intel, target: x86_64-apple-darwin, python: "3.12", manylinux: "off" }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, python: "3.13", manylinux: "off" }
           - { os: macos-15-intel, target: x86_64-apple-darwin, python: "3.14", manylinux: "off" }
           # macOS aarch64
           - { os: macos-latest, target: aarch64-apple-darwin, python: "3.12", manylinux: "off" }
+          - { os: macos-latest, target: aarch64-apple-darwin, python: "3.13", manylinux: "off" }
           - { os: macos-latest, target: aarch64-apple-darwin, python: "3.14", manylinux: "off" }
     steps:
       - uses: actions/checkout@v4
@@ -81,44 +84,6 @@ jobs:
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}-py${{ matrix.python }}
           path: dist/*.whl
-
-  build-zed-extension:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip1
-      - name: Build Zed extension (WASM)
-        run: cargo build --release -p zed-binforge --target wasm32-wasip1
-      - name: Package Zed extension
-        run: |
-          mkdir -p dist
-          ls -la target/wasm32-wasip1/release/*.wasm
-          # cargo заменяет дефисы на подчёркивания: zed-binforge -> zed_binforge.wasm
-          cp target/wasm32-wasip1/release/*.wasm dist/
-      - name: Upload Zed extension artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: zed-extension-wasm
-          path: dist/*.wasm
-
-  release-zed-extension:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-zed-extension]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: zed-extension-wasm
-          path: dist
-      - name: Upload Zed extension to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.wasm
 
   publish-pypi:
     if: startsWith(github.ref, 'refs/tags/v')

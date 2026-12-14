@@ -19,7 +19,7 @@ use crate::value::{PackedField, Value, ValueType};
 type PreparedEntry = (String, ValueType, Vec<u8>, OptionsMask, EntryOptions);
 pub type RawEntry<'a> = (&'a str, ValueType, Cow<'a, [u8]>);
 
-const SHIFT_BUF_SIZE: usize = 256 * 1024;
+const SHIFT_BUF_SIZE: usize = 1024 * 1024;
 const INITIAL_BATCH_BUF_SIZE: usize = 64 * 1024;
 
 fn generate_global_nonce(
@@ -900,8 +900,12 @@ impl<S: Read + Write + Seek> BinForge<S> {
                 let idx = matched_prefix;
                 let schema_opts = schema.field_options.get(idx).cloned().unwrap_or_default();
                 let effective_opts = Self::merge_field_options(&schema_opts, entry.options);
-                let compacted =
-                    Self::compact_value_with_schemas(schemas, struct_mode, entry.value)?;
+                let compacted = Self::compact_value_with_schemas(
+                    schemas,
+                    struct_mode,
+                    cipher_key,
+                    entry.value,
+                )?;
                 packed_fields.push(Self::pack_field_with_key(
                     cipher_key,
                     idx as u64,
@@ -937,8 +941,12 @@ impl<S: Read + Write + Seek> BinForge<S> {
                 })?;
                 let schema_opts = schema.field_options.get(idx).cloned().unwrap_or_default();
                 let effective_opts = Self::merge_field_options(&schema_opts, entry.options);
-                let compacted =
-                    Self::compact_value_with_schemas(schemas, struct_mode, entry.value)?;
+                let compacted = Self::compact_value_with_schemas(
+                    schemas,
+                    struct_mode,
+                    cipher_key,
+                    entry.value,
+                )?;
                 packed_fields.push(Self::pack_field_with_key(
                     cipher_key,
                     idx as u64,
@@ -1022,6 +1030,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
     fn compact_value_with_schemas(
         schemas: &HashMap<u16, StructSchema>,
         struct_mode: bool,
+        cipher_key: Option<&[u8; 32]>,
         val: Value,
     ) -> BFResult<Value> {
         if !struct_mode || schemas.is_empty() {
@@ -1046,11 +1055,15 @@ impl<S: Read + Write + Seek> BinForge<S> {
                     let mut packed_fields = Vec::with_capacity(schema.fields.len());
                     for (idx, field) in schema.fields.iter().enumerate() {
                         let field_val = map.remove(field).unwrap_or(Value::Null);
-                        let compacted =
-                            Self::compact_value_with_schemas(schemas, struct_mode, field_val)?;
+                        let compacted = Self::compact_value_with_schemas(
+                            schemas,
+                            struct_mode,
+                            cipher_key,
+                            field_val,
+                        )?;
                         let f_opts = schema.field_options.get(idx).cloned().unwrap_or_default();
                         packed_fields.push(Self::pack_field_with_key(
-                            None, idx as u64, compacted, &f_opts,
+                            cipher_key, idx as u64, compacted, &f_opts,
                         )?);
                     }
                     Ok(Value::Struct(id, schema.index_width(), packed_fields))
@@ -1059,7 +1072,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
                     for (k, v) in map {
                         compacted.insert(
                             k,
-                            Self::compact_value_with_schemas(schemas, struct_mode, v)?,
+                            Self::compact_value_with_schemas(schemas, struct_mode, cipher_key, v)?,
                         );
                     }
                     Ok(Value::Map(compacted))
@@ -1071,6 +1084,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
                     out.push(Self::compact_value_with_schemas(
                         schemas,
                         struct_mode,
+                        cipher_key,
                         item,
                     )?);
                 }
@@ -1082,6 +1096,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
                     out.push(Self::compact_value_with_schemas(
                         schemas,
                         struct_mode,
+                        cipher_key,
                         item,
                     )?);
                 }
@@ -1098,6 +1113,7 @@ impl<S: Read + Write + Seek> BinForge<S> {
             other => Self::compact_value_with_schemas(
                 &self.table.schemas,
                 self.head.flags.struct_mode,
+                self.cipher_key.as_ref(),
                 other,
             ),
         }
@@ -1524,6 +1540,12 @@ impl<S: Read + Write + Seek> BinForge<S> {
             return Ok(());
         }
 
+        // If a global hash is required but the archive has been modified since the
+        // last seal(), recompute it so the flushed TOC contains a current hash.
+        if self.head.flags.has_global_hash && self.dirty {
+            self.update_global_hash()?;
+        }
+
         // Rotate the 96-bit AES-GCM nonce on every encrypted TOC write so the same
         // (key, nonce) pair is never reused across updates.
         if self.head.flags.global_encrypt {
@@ -1690,8 +1712,10 @@ impl BinForge<Cursor<Mmap>> {
 
 impl<S: Read + Seek> Drop for BinForge<S> {
     fn drop(&mut self) {
-        if let Some(flush) = self.flush_fn {
-            let _ = flush(self);
+        if let Some(flush) = self.flush_fn
+            && let Err(e) = flush(self)
+        {
+            log::error!("BinForge flush during Drop failed: {e}");
         }
     }
 }

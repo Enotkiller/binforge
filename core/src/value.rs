@@ -185,6 +185,11 @@ impl TryFrom<Value> for Vec<u8> {
     }
 }
 
+/// Generates `From<Vec<T>>` and `TryFrom<Value>` impls for typed vector values.
+///
+/// Note: `u8` is intentionally excluded. `Vec<u8>` maps to `Value::Bytes`
+/// (not `Value::Array(ValueType::U8, ...)`), so adding `u8` here would cause
+/// a conflicting `From<Vec<u8>>` implementation.
 macro_rules! impl_typed_vec_value {
     ($($t:ty => $vtype:expr, $variant:ident),* $(,)?) => {
         $(

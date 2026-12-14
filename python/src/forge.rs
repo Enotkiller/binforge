@@ -12,15 +12,15 @@ use binforge::{
     BinForge as CoreBinForge, Entry, EntryOptions, HeadFlags, StructSchema, Value, ValueType,
 };
 
-use crate::codec::{
-    SliceReader, build_interned_fields, coerce_value_type, decode_slice_to_py, py_to_value,
-    value_to_py,
-};
+use crate::codec::{SliceReader, coerce_value_type, decode_slice_to_py, py_to_value, value_to_py};
 use crate::error::{parse_cipher_key, parse_custom_magic, to_py_err};
 use crate::record::PyRecord;
 
 /// Threshold above which `set_many` offloads type coercion and struct field packing to `rayon`.
 const PARALLEL_BATCH_THRESHOLD: usize = 512;
+
+type InternedFieldMap = HashMap<u16, Vec<Py<PyString>>>;
+type CachedSchemaMaps = (HashMap<u64, u16>, InternedFieldMap);
 
 /// Cached metadata for a registered Python class (`@dataclass` / annotated type)
 /// enabling O(1) lookup without string-matching field names or HashMap lookups on every object.
@@ -52,6 +52,8 @@ pub struct PyBinForge {
     field_types: HashMap<(u16, String), ValueType>,
     class_schemas: HashMap<usize, CachedClassSchema>,
     schema_by_field_hash: HashMap<u64, u16>,
+    /// Cached interned Python field names per schema id, avoiding `PyString::intern` on hot reads.
+    interned_fields: InternedFieldMap,
     cipher_key: Option<[u8; 32]>,
     struct_mode: bool,
     compact_ints: bool,
@@ -67,6 +69,62 @@ impl PyBinForge {
             )),
             Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
         }
+    }
+
+    /// Populates `schema_by_field_hash` and `interned_fields` from existing schemas.
+    fn cache_schemas_from_map(
+        py: Python<'_>,
+        schemas: &HashMap<u16, StructSchema>,
+    ) -> CachedSchemaMaps {
+        use std::hash::{Hash, Hasher};
+
+        let mut schema_by_field_hash = HashMap::with_capacity(schemas.len());
+        let mut interned_fields = HashMap::with_capacity(schemas.len());
+
+        for (sid, schema) in schemas {
+            let mut sorted_fields = schema.fields.clone();
+            sorted_fields.sort();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            sorted_fields.hash(&mut hasher);
+            schema_by_field_hash.insert(hasher.finish(), *sid);
+
+            let py_names = schema
+                .fields
+                .iter()
+                .map(|name| PyString::intern(py, name).unbind())
+                .collect();
+            interned_fields.insert(*sid, py_names);
+        }
+
+        (schema_by_field_hash, interned_fields)
+    }
+
+    /// Ensures `interned_fields` is populated and returns cheap GIL-bound references.
+    fn bound_interned_fields<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<HashMap<u16, Vec<Bound<'py, PyString>>>> {
+        if self.interned_fields.is_empty() {
+            let schemas = match &self.engine {
+                Engine::ReadOnlyMmap(bf) => bf.schemas(),
+                Engine::ReadWrite(bf) => bf.schemas(),
+                Engine::Closed => return Err(PyRuntimeError::new_err("Archive is already closed")),
+            };
+            for (sid, schema) in schemas {
+                let py_names = schema
+                    .fields
+                    .iter()
+                    .map(|name| PyString::intern(py, name).unbind())
+                    .collect();
+                self.interned_fields.insert(*sid, py_names);
+            }
+        }
+
+        Ok(self
+            .interned_fields
+            .iter()
+            .map(|(id, names)| (*id, names.iter().map(|s| s.bind(py).clone()).collect()))
+            .collect())
     }
 
     /// Fast O(1) extraction of a Python object into a pure-Rust `PendingItem` under the GIL.
@@ -284,11 +342,13 @@ impl PyBinForge {
     }
 
     fn get_required<'py>(&mut self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+        let interned = self.bound_interned_fields(py)?;
+        let cipher_key = self.cipher_key;
+
         match &mut self.engine {
             Engine::ReadOnlyMmap(bf) => {
-                let (val_type, raw_cow) = bf.unpack_one_raw(key).map_err(to_py_err)?;
                 let schemas = bf.schemas();
-                let interned = build_interned_fields(py, schemas);
+                let (val_type, raw_cow) = bf.unpack_one_raw(key).map_err(to_py_err)?;
                 let mut reader = SliceReader::new(&raw_cow);
                 decode_slice_to_py(
                     py,
@@ -296,14 +356,13 @@ impl PyBinForge {
                     val_type,
                     schemas,
                     &interned,
-                    self.cipher_key.as_ref(),
+                    cipher_key.as_ref(),
                 )
             }
             Engine::ReadWrite(bf) => {
                 let val = bf.get_value(key).map_err(to_py_err)?;
                 let schemas = bf.schemas();
-                let interned = build_interned_fields(py, schemas);
-                value_to_py(py, val, schemas, &interned, self.cipher_key.as_ref())
+                value_to_py(py, val, schemas, &interned, cipher_key.as_ref())
             }
             Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
         }
@@ -341,6 +400,7 @@ impl PyBinForge {
             field_types: HashMap::new(),
             class_schemas: HashMap::new(),
             schema_by_field_hash: HashMap::new(),
+            interned_fields: HashMap::new(),
             cipher_key: key,
             struct_mode,
             compact_ints,
@@ -349,15 +409,24 @@ impl PyBinForge {
 
     #[staticmethod]
     #[pyo3(signature = (path, cipher_key = None, compact_ints = false))]
-    fn open(path: &str, cipher_key: Option<&[u8]>, compact_ints: bool) -> PyResult<Self> {
+    fn open(
+        py: Python<'_>,
+        path: &str,
+        cipher_key: Option<&[u8]>,
+        compact_ints: bool,
+    ) -> PyResult<Self> {
         let key = parse_cipher_key(cipher_key)?;
         let bf = CoreBinForge::open_file(path, key).map_err(to_py_err)?;
         let struct_mode = bf.is_struct_mode();
+        let (schema_by_field_hash, interned_fields) =
+            Self::cache_schemas_from_map(py, bf.schemas());
+
         Ok(Self {
             engine: Engine::ReadWrite(bf),
             field_types: HashMap::new(),
             class_schemas: HashMap::new(),
-            schema_by_field_hash: HashMap::new(),
+            schema_by_field_hash,
+            interned_fields,
             cipher_key: key,
             struct_mode,
             compact_ints,
@@ -366,15 +435,19 @@ impl PyBinForge {
 
     #[staticmethod]
     #[pyo3(signature = (path, cipher_key = None))]
-    fn open_mmap(path: &str, cipher_key: Option<&[u8]>) -> PyResult<Self> {
+    fn open_mmap(py: Python<'_>, path: &str, cipher_key: Option<&[u8]>) -> PyResult<Self> {
         let key = parse_cipher_key(cipher_key)?;
         let bf = CoreBinForge::open_mmap(path, key).map_err(to_py_err)?;
         let struct_mode = bf.is_struct_mode();
+        let (schema_by_field_hash, interned_fields) =
+            Self::cache_schemas_from_map(py, bf.schemas());
+
         Ok(Self {
             engine: Engine::ReadOnlyMmap(bf),
             field_types: HashMap::new(),
             class_schemas: HashMap::new(),
-            schema_by_field_hash: HashMap::new(),
+            schema_by_field_hash,
+            interned_fields,
             cipher_key: key,
             struct_mode,
             compact_ints: false,
@@ -497,6 +570,11 @@ impl PyBinForge {
             })
             .collect();
 
+        let py_interned_names: Vec<Py<PyString>> = cached_fields
+            .iter()
+            .map(|(_, py_name, _)| py_name.clone_ref(py))
+            .collect();
+
         let paired: Vec<(String, EntryOptions)> = field_names
             .clone()
             .into_iter()
@@ -527,12 +605,15 @@ impl PyBinForge {
         }
 
         // Compute hash of sorted field names for fast dict lookup
-        let mut sorted_fields = field_names.clone();
+        let mut sorted_fields = field_names;
         sorted_fields.sort();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         use std::hash::{Hash, Hasher};
         sorted_fields.hash(&mut hasher);
         self.schema_by_field_hash.insert(hasher.finish(), sid);
+
+        // Cache interned Py<PyString> field names for fast get() lookups
+        self.interned_fields.insert(sid, py_interned_names);
 
         Ok(sid)
     }
@@ -761,12 +842,13 @@ impl PyBinForge {
     /// Reads all records in a single zero-copy pass directly into Python objects
     /// (with parallel decompression/decryption via `rayon` when compressed/encrypted records exist).
     fn get_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let interned = self.bound_interned_fields(py)?;
+        let cipher_key = self.cipher_key;
+
         match &mut self.engine {
             Engine::ReadOnlyMmap(bf) => {
                 let slice = bf.mmap_slice();
                 let schemas = bf.schemas();
-                let interned = build_interned_fields(py, schemas);
-                let cipher_key = self.cipher_key;
 
                 let dict = PyDict::new(py);
                 if !bf.has_packed_records() {
@@ -809,8 +891,6 @@ impl PyBinForge {
             Engine::ReadWrite(bf) => {
                 let all_map = bf.get_all_seq().map_err(to_py_err)?;
                 let schemas = bf.schemas();
-                let interned = build_interned_fields(py, schemas);
-                let cipher_key = self.cipher_key;
 
                 let dict = PyDict::new(py);
                 for (k, v) in all_map {
@@ -831,12 +911,13 @@ impl PyBinForge {
         py: Python<'py>,
         keys: Vec<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let interned = self.bound_interned_fields(py)?;
+        let cipher_key = self.cipher_key;
+
         match &mut self.engine {
             Engine::ReadOnlyMmap(bf) => {
                 let raw_entries = bf.unpack_many_raw(&keys).map_err(to_py_err)?;
                 let schemas = bf.schemas();
-                let interned = build_interned_fields(py, schemas);
-                let cipher_key = self.cipher_key;
 
                 let dict = PyDict::new(py);
                 for (key, val_type, raw_cow) in raw_entries {
@@ -855,8 +936,6 @@ impl PyBinForge {
             }
             Engine::ReadWrite(bf) => {
                 let schemas = bf.schemas().clone();
-                let interned = build_interned_fields(py, &schemas);
-                let cipher_key = self.cipher_key;
 
                 let dict = PyDict::new(py);
                 for k in keys {

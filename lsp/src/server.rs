@@ -7,11 +7,47 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 use crate::inspector::{
     inspect_archive, parse_key_string, parse_snapshot_from_view_text, render_snapshot,
 };
-use crate::types::{ServerState, ViewMode};
+use crate::types::{ArchiveSnapshot, ServerState, ViewMode};
 
 pub struct Backend {
     pub client: Client,
     pub state: Arc<RwLock<ServerState>>,
+}
+
+/// Computes exact `(start_line, end_line)` 0-based line ranges in the rendered `.bfrg-view`
+/// for every entry in `snap`, accounting for multi-line values (`Struct`, `Map`, `Array`),
+/// optional error/lock banners, and `[ HEADER ]` table blocks in `ViewMode::Table`.
+fn entry_line_ranges(snap: &ArchiveSnapshot, mode: ViewMode) -> Vec<(u32, u32)> {
+    // 3 lines banner + "\n[ DATA (KEY-VALUE) ]\n" (2 lines) = 5 lines base
+    let mut line: u32 = 5;
+
+    if snap.error_message.is_some() {
+        line += 2; // "\n! ERROR: ...\n"
+    }
+    if snap.needs_key {
+        line += 1; // "! LOCKED: ...\n"
+    }
+    if mode == ViewMode::Table {
+        // "\n[ HEADER ]\n" (2) + box table with 1 data row (5 lines) + "\n" (1) = 8 lines
+        line += 8;
+    }
+
+    let mut ranges = Vec::with_capacity(snap.entries.len());
+    for e in &snap.entries {
+        let val_repr = e
+            .decoded_value
+            .as_deref()
+            .unwrap_or("<ENCRYPTED: cipher key required>");
+        // `format!("{} = {}\n\n", e.key, val_repr)`
+        let newline_count = val_repr.bytes().filter(|&b| b == b'\n').count() as u32;
+        let start_line = line;
+        let end_line = line + newline_count;
+        ranges.push((start_line, end_line));
+        // Advance past the value lines + trailing blank line
+        line = end_line + 2;
+    }
+
+    ranges
 }
 
 #[tower_lsp::async_trait]
@@ -112,11 +148,12 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
+        let ranges = entry_line_ranges(snap, st.mode);
         let symbols: Vec<SymbolInformation> = snap
             .entries
             .iter()
-            .enumerate()
-            .map(|(idx, e)| {
+            .zip(ranges)
+            .map(|(e, (start_line, end_line))| {
                 let kind = match e.val_type {
                     binforge::ValueType::Struct => SymbolKind::STRUCT,
                     binforge::ValueType::File => SymbolKind::FILE,
@@ -140,8 +177,8 @@ impl LanguageServer for Backend {
                     location: Location {
                         uri: params.text_document.uri.clone(),
                         range: Range::new(
-                            Position::new(idx as u32, 0),
-                            Position::new(idx as u32, 0),
+                            Position::new(start_line, 0),
+                            Position::new(end_line, u32::MAX),
                         ),
                     },
                     container_name: Some(format!("BinForge [{}]", snap.magic_str)),
@@ -185,8 +222,25 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
-        let line_idx = params.text_document_position_params.position.line as usize;
-        if let Some(entry) = snap.entries.get(line_idx) {
+        let line = params.text_document_position_params.position.line;
+        let ranges = entry_line_ranges(snap, st.mode);
+
+        let entry_idx = ranges
+            .binary_search_by(|&(start, end)| {
+                if line < start {
+                    std::cmp::Ordering::Greater
+                } else if line > end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok();
+
+        if let Some(idx) = entry_idx
+            && let Some(entry) = snap.entries.get(idx)
+        {
+            let (start, end) = ranges[idx];
             return Ok(Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
                     kind: MarkupKind::Markdown,
@@ -196,7 +250,10 @@ impl LanguageServer for Backend {
                         entry.decoded_value.as_deref().unwrap_or("<encrypted>")
                     ),
                 }),
-                range: None,
+                range: Some(Range::new(
+                    Position::new(start, 0),
+                    Position::new(end, u32::MAX),
+                )),
             }));
         }
 

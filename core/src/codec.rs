@@ -11,6 +11,11 @@ use crate::types::{
 };
 use crate::value::{PackedField, Value, ValueType};
 
+/// Maximum reasonable length for a single allocated buffer.
+/// Prevents OOM panics when reading corrupted or specially crafted .bfrg files
+/// that contain absurdly large length fields (e.g. u64::MAX).
+const MAX_REASONABLE_LEN: usize = 256 * 1024 * 1024; // 256 MiB
+
 impl HeadFlags {
     pub fn get_size(&self) -> u64 {
         let mut size = 0;
@@ -1026,6 +1031,12 @@ fn read_len<R: Read>(r: &mut R) -> BFResult<usize> {
     }?;
     #[cfg(debug_assertions)]
     debug!("Read len {res}");
+    if res > MAX_REASONABLE_LEN {
+        return Err(BinForgeError::InvalidData(format!(
+            "Requested length {res} exceeds maximum reasonable length {}",
+            MAX_REASONABLE_LEN
+        )));
+    }
     Ok(res)
 }
 

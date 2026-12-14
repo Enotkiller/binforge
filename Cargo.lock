@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "binforge"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "aes-gcm",
  "binforge-derive",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "binforge-derive"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "binforge-lsp"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "binforge",
  "serde",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "binforge-py"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "binforge",
  "memmap2",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "zed-binforge"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "zed_extension_api",
 ]

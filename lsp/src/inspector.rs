@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use binforge::{BinForge, Head, Table, Value, ValueType};
+use binforge::{BinForge, Head, StructSchema, Table, Value, ValueType};
 
 use crate::types::{ArchiveSnapshot, ParsedEntryInfo, ViewMode};
 
@@ -45,7 +46,11 @@ pub fn is_binforge_candidate(path: &Path) -> bool {
 }
 
 /// Formats a `Value` for human-readable display.
-pub fn format_value_pretty(val: &Value, indent: usize) -> String {
+pub fn format_value_pretty(
+    val: &Value,
+    indent: usize,
+    schemas: Option<&HashMap<u16, StructSchema>>,
+) -> String {
     let pad = "  ".repeat(indent);
     let inner_pad = "  ".repeat(indent + 1);
 
@@ -84,7 +89,6 @@ pub fn format_value_pretty(val: &Value, indent: usize) -> String {
                             | Value::U8(_)
                             | Value::U16(_)
                             | Value::U32(_)
-                            | Value::U64(_)
                             | Value::F32(_)
                             | Value::F64(_)
                             | Value::Str(_)
@@ -93,7 +97,7 @@ pub fn format_value_pretty(val: &Value, indent: usize) -> String {
             {
                 let parts: Vec<String> = items
                     .iter()
-                    .map(|v| format_value_pretty(v, indent + 1))
+                    .map(|v| format_value_pretty(v, indent + 1, schemas))
                     .collect();
                 return format!("[{}]", parts.join(", "));
             }
@@ -102,7 +106,7 @@ pub fn format_value_pretty(val: &Value, indent: usize) -> String {
             for item in items.iter().take(20) {
                 lines.push(format!(
                     "{inner_pad}{},",
-                    format_value_pretty(item, indent + 1)
+                    format_value_pretty(item, indent + 1, schemas)
                 ));
             }
             if items.len() > 20 {
@@ -118,7 +122,7 @@ pub fn format_value_pretty(val: &Value, indent: usize) -> String {
             keys.sort();
             let mut lines = Vec::with_capacity(keys.len());
             for k in keys {
-                let v_str = format_value_pretty(&map[k], indent + 1);
+                let v_str = format_value_pretty(&map[k], indent + 1, schemas);
                 lines.push(format!("{inner_pad}{k}: {v_str},"));
             }
             format!("{{\n{}\n{pad}}}", lines.join("\n"))
@@ -127,11 +131,21 @@ pub fn format_value_pretty(val: &Value, indent: usize) -> String {
             if fields.is_empty() {
                 return format!("Struct#{sid} {{}}");
             }
+            // Look up field names from the registered schema by f.field_index.
+            let field_names = schemas
+                .and_then(|s| s.get(sid))
+                .map(|schema| &schema.fields);
             let mut lines = Vec::with_capacity(fields.len());
-            for (idx, f) in fields.iter().enumerate() {
-                let debug_str = format!("{f:?}");
-                let compact = debug_str.split_whitespace().collect::<Vec<_>>().join(" ");
-                lines.push(format!("{inner_pad}field_{idx}: {compact},"));
+            for f in fields.iter() {
+                let field_name = field_names
+                    .and_then(|names| names.get(f.field_index as usize))
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let val_str = match &f.inline_value {
+                    Some(v) => format_value_pretty(v, indent + 1, schemas),
+                    None => format!("<packed: {} bytes>", f.data.len()),
+                };
+                lines.push(format!("{inner_pad}{field_name}: {val_str},"));
             }
             format!("Struct#{sid} {{\n{}\n{pad}}}", lines.join("\n"))
         }
@@ -311,10 +325,9 @@ pub fn inspect_archive(path: &Path, cipher_key: Option<[u8; 32]>) -> ArchiveSnap
             needs_key = true;
         }
 
-        let decoded_value = bf_reader
-            .as_mut()
-            .and_then(|bf| bf.get_value(k).ok())
-            .map(|v| format_value_pretty(&v, 0));
+        let val = bf_reader.as_mut().and_then(|bf| bf.get_value(k).ok());
+        let schemas = bf_reader.as_ref().map(|bf| bf.schemas());
+        let decoded_value = val.map(|v| format_value_pretty(&v, 0, schemas));
 
         entries.push(ParsedEntryInfo {
             key: rec.key.clone(),
