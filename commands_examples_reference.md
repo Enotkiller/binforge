@@ -30,10 +30,10 @@ just ci
 just clean
 ```
 
-## Rust Examples
+## Rust Examples & Benchmarks
 
 ```bash
-# 1. Basic key-value storage, capacity slots, Zstd, AES-256-GCM, SHA-256, and set_many
+# 1. Basic key-value storage, global TOC compression/encryption/sealing, Zstd, AES-256-GCM, and set_many
 cargo run --package binforge --example basic_usage
 
 # 2. Struct Mode with #[derive(Struct)], field_capacity, per-field options, and parallel get_all
@@ -41,12 +41,15 @@ cargo run --package binforge --example struct_and_field_options
 
 # 3. Storing, verifying, extracting, and compacting files and directory trees
 cargo run --package binforge --example files_and_dirs
+
+# 4. Rust core performance & disk-size benchmark (always run with --release)
+cargo run --release --package binforge --example bench_core
 ```
 
 ## Python Examples & Benchmarks
 
 ```bash
-# 1. Basic Python dictionary-like API, Record options, and mmap reads
+# 1. Basic Python dictionary-like API, Record options, global TOC sealing, and mmap reads
 cd python && uv run python examples/basic_usage.py
 
 # 2. Struct Mode with @dataclass, Field[T], field_capacity, and parallel get_all
@@ -55,8 +58,9 @@ cd python && uv run python examples/struct_and_field_options.py
 # 3. Packing, verifying, and extracting files and directories in Python
 cd python && uv run python examples/files_and_dirs.py
 
-# 4. Performance & disk-size benchmark (JSON vs Map Mode vs Struct Mode)
-cd python && uv run python bench_json.py
+# 4. Configuration format comparison (JSON vs Struct Mode vs compact_ints)
+cd python && uv run python examples/config_comparison.py
 
-cd python && uv run examples/config_comparison.py
+# 5. Performance & disk-size benchmark (build extension with --release first)
+cd python && uv run python bench_json.py
 ```

@@ -466,7 +466,13 @@ pub fn py_to_value(obj: &Bound<'_, PyAny>, compact_ints: bool) -> PyResult<Value
     )))
 }
 
-pub fn value_to_py<'py>(py: Python<'py>, val: Value) -> PyResult<Bound<'py, PyAny>> {
+pub fn value_to_py<'py>(
+    py: Python<'py>,
+    val: Value,
+    schemas: &HashMap<u16, StructSchema>,
+    interned_fields: &HashMap<u16, Vec<Bound<'py, PyString>>>,
+    cipher_key: Option<&[u8; 32]>,
+) -> PyResult<Bound<'py, PyAny>> {
     Ok(match val {
         Value::Null => py.None().into_bound(py),
         Value::Bool(v) => v.into_pyobject(py)?.to_owned().into_any(),
@@ -487,24 +493,61 @@ pub fn value_to_py<'py>(py: Python<'py>, val: Value) -> PyResult<Bound<'py, PyAn
         Value::Array(_, items) | Value::DynamicArray(items) => {
             let py_items: Vec<Bound<'py, PyAny>> = items
                 .into_iter()
-                .map(|item| value_to_py(py, item))
+                .map(|item| value_to_py(py, item, schemas, interned_fields, cipher_key))
                 .collect::<PyResult<_>>()?;
             PyList::new(py, py_items)?.into_any()
         }
         Value::Map(map) => {
             let dict = PyDict::new(py);
             for (k, v) in map {
-                dict.set_item(k, value_to_py(py, v)?)?;
+                dict.set_item(
+                    PyString::intern(py, &k),
+                    value_to_py(py, v, schemas, interned_fields, cipher_key)?,
+                )?;
             }
             dict.into_any()
         }
         Value::Dir(files) => PyList::new(py, files)?.into_any(),
-        Value::Struct(_, _, fields) => PyList::new(
-            py,
-            fields
-                .into_iter()
-                .map(|pf| PyBytes::new(py, &pf.data).into_any()),
-        )?
-        .into_any(),
+        Value::Struct(struct_id, _, fields) => {
+            let schema = schemas.get(&struct_id).ok_or_else(|| {
+                PyValueError::new_err(format!("Unknown struct schema id: {struct_id}"))
+            })?;
+            let cached_names = interned_fields.get(&struct_id);
+            let dict = PyDict::new(py);
+
+            for pf in fields {
+                let field_idx = pf.field_index as usize;
+                let val_obj = if let Some(inline_val) = pf.inline_value {
+                    value_to_py(py, inline_val, schemas, interned_fields, cipher_key)?
+                } else {
+                    let unpacked =
+                        unpack_entry(&pf.data, pf.mask, cipher_key).map_err(to_py_err)?;
+                    let mut inner_reader = SliceReader::new(&unpacked);
+                    decode_slice_to_py(
+                        py,
+                        &mut inner_reader,
+                        pf.val_type,
+                        schemas,
+                        interned_fields,
+                        cipher_key,
+                    )?
+                };
+
+                if let Some(names) = cached_names
+                    && let Some(py_key) = names.get(field_idx)
+                {
+                    dict.set_item(py_key, val_obj)?;
+                } else {
+                    let fname = schema.fields.get(field_idx).ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "Struct '{}' field index {field_idx} out of bounds",
+                            schema.name
+                        ))
+                    })?;
+                    dict.set_item(PyString::intern(py, fname), val_obj)?;
+                }
+            }
+            dict.into_any()
+        }
     })
 }

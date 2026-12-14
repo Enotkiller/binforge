@@ -5,7 +5,14 @@ fn main() -> binforge::BFResult<()> {
     let key = [0x11u8; 32];
 
     {
-        let mut db = BinForge::create_file(&path, HeadFlags::default(), Some(key))?;
+        let flags = HeadFlags {
+            global_compress: true,
+            global_encrypt: true,
+            has_global_hash: true,
+            has_custom_magic: true,
+            ..HeadFlags::default()
+        };
+        let mut db = BinForge::create_file_with_magic(&path, flags, Some(key), Some(*b"GAME"))?;
 
         db.set("player_name", "Arthur")?;
         db.set_with("hp", 100i32, EntryOptions::new().with_capacity(64).hash())?;
@@ -24,9 +31,15 @@ fn main() -> binforge::BFResult<()> {
             ],
             EntryOptions::new().compress(),
         )?;
+
+        // Вычисляем глобальный SHA-256 оглавления и запечатываем архив
+        db.seal()?;
     }
 
     let mut ro = BinForge::open_mmap(&path, Some(key))?;
+    assert_eq!(ro.custom_magic(), Some(b"GAME"));
+    assert!(ro.verify_global_hash()?);
+
     let name: String = ro.get("player_name")?;
     let hp: i32 = ro.get("hp")?;
     let token: String = ro.get("api_token")?;

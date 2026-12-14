@@ -5,6 +5,9 @@ use syn::{Data, DeriveInput, Fields, LitInt, parse_macro_input};
 /// Derives `binforge::BinForgeStruct`, `From<T> for binforge::Value`,
 /// and `TryFrom<binforge::Value> for T` for seamless struct storage and retrieval.
 ///
+/// Supported container attributes:
+/// - `#[binforge(field_capacity = 255)]`
+///
 /// Supported field attributes:
 /// - `#[binforge(compress)]`
 /// - `#[binforge(encrypt)]`
@@ -16,6 +19,26 @@ pub fn derive_binforge_struct(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let struct_ident = &input.ident;
     let struct_name_str = struct_ident.to_string();
+
+    let mut struct_field_capacity: Option<u64> = None;
+    for attr in &input.attrs {
+        if attr.path().is_ident("binforge") {
+            let res = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("field_capacity") {
+                    let val = meta.value()?;
+                    let lit: LitInt = val.parse()?;
+                    struct_field_capacity = Some(lit.base10_parse()?);
+                    return Ok(());
+                }
+                Err(meta.error(
+                    "Unsupported container #[binforge(...)] option (expected field_capacity = N)",
+                ))
+            });
+            if let Err(err) = res {
+                return err.to_compile_error().into();
+            }
+        }
+    }
 
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
@@ -127,6 +150,15 @@ pub fn derive_binforge_struct(input: TokenStream) -> TokenStream {
         });
     }
 
+    let field_capacity_fn = match struct_field_capacity {
+        Some(cap) => quote! {
+            fn field_capacity() -> Option<u64> {
+                Some(#cap)
+            }
+        },
+        None => quote! {},
+    };
+
     let expanded = quote! {
         impl ::binforge::BinForgeStruct for #struct_ident {
             fn struct_name() -> &'static str {
@@ -140,6 +172,8 @@ pub fn derive_binforge_struct(input: TokenStream) -> TokenStream {
             fn into_entries(self) -> Vec<(String, ::binforge::Entry)> {
                 vec![ #(#to_entries_tokens),* ]
             }
+
+            #field_capacity_fn
         }
 
         impl From<#struct_ident> for ::binforge::Value {

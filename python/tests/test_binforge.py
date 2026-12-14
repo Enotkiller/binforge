@@ -30,6 +30,11 @@ def test_primitives_and_collections(tmp_path: Path):
         db["nested_dict"] = {"hp": 100, "tags": ["boss", "undead"]}
 
     with BinForge.open(db_path) as db:
+        assert len(db) == 10
+        assert "none_val" in db
+        assert "missing_key" not in db
+        assert db.get("missing_key") is None
+        assert db.get("missing_key", 42) == 42
         assert db["none_val"] is None
         assert db["bool_val"] is True
         assert db["int_val"] == -42
@@ -149,9 +154,13 @@ def test_open_mmap_readonly(tmp_path: Path):
 
 def test_struct_mode_and_dataclasses(tmp_path: Path):
     db_path = str(tmp_path / "structs.bfrg")
+    key = b"S" * 32
 
-    with BinForge.create(db_path) as db:
-        sid = db.register_struct(Player)
+    with BinForge.create(db_path, cipher_key=key) as db:
+        sid = db.register_struct(
+            Player,
+            field_opts={"name": Record().encrypt().hash()},
+        )
         assert sid == 0
         assert db.schemas() == {"Player": ["id", "name", "hp", "pos", "inventory"]}
 
@@ -167,19 +176,28 @@ def test_struct_mode_and_dataclasses(tmp_path: Path):
             "inventory": [5],
         }
 
-    with BinForge.open_mmap(db_path) as ro:
+    expected_p1 = {
+        "id": 1,
+        "name": "Alice",
+        "hp": 100,
+        "pos": [1.5, 2.5],
+        "inventory": [10, 20],
+    }
+    expected_p2 = {
+        "id": 2,
+        "name": "Bob",
+        "hp": 85,
+        "pos": [3.0, 4.0],
+        "inventory": [5],
+    }
+
+    # Проверяем чтение в обычном ReadWrite режиме (BinForge.open)
+    with BinForge.open(db_path, cipher_key=key) as rw:
+        assert rw["p1"] == expected_p1
+        assert rw.get_all() == {"p1": expected_p1, "p2": expected_p2}
+
+    # Проверяем чтение в zero-copy mmap режиме (BinForge.open_mmap)
+    with BinForge.open_mmap(db_path, cipher_key=key) as ro:
         assert ro.schemas() == {"Player": ["id", "name", "hp", "pos", "inventory"]}
-        assert ro["p1"] == {
-            "id": 1,
-            "name": "Alice",
-            "hp": 100,
-            "pos": [1.5, 2.5],
-            "inventory": [10, 20],
-        }
-        assert ro["p2"] == {
-            "id": 2,
-            "name": "Bob",
-            "hp": 85,
-            "pos": [3.0, 4.0],
-            "inventory": [5],
-        }
+        assert ro["p1"] == expected_p1
+        assert ro["p2"] == expected_p2

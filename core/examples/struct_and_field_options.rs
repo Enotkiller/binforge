@@ -1,8 +1,10 @@
 use binforge::{
-    BinForge, Entry, EntryOptions, HeadFlags, RegisterStructExt, Struct, Value, ValueType,
+    BinForge, Entry, EntryOptions, FieldIndexWidth, HeadFlags, RegisterStructExt, Struct, Value,
+    ValueType,
 };
 
 #[derive(Struct, Debug, PartialEq)]
+#[binforge(field_capacity = 255)]
 struct Account {
     id: u64,
     #[binforge(capacity = 64)]
@@ -20,9 +22,8 @@ fn main() -> binforge::BFResult<()> {
     {
         let mut db = BinForge::create_file(&path, HeadFlags::default(), Some(key))?;
 
-        // 1. Register derived struct with reserved field_capacity (e.g., 255 -> u8 indices;
-        //    use > 255 to pre-allocate u16 indices for future schema growth without re-encoding).
-        db.register_type_with_capacity::<Account>(255)?;
+        // 1. #[binforge(field_capacity = 255)] automatically reserves 1-byte u8 indices
+        db.register_type::<Account>()?;
 
         // 2. Write typed Rust structs directly using #[derive(Struct)]
         let alice = Account {
@@ -52,9 +53,17 @@ fn main() -> binforge::BFResult<()> {
             ],
             EntryOptions::new().hash(),
         )?;
+
+        // 4. Schema evolution: registering a struct with >255 fields uses u16 indices
+        let wide_fields: Vec<String> = (0..300).map(|i| format!("stat_{i}")).collect();
+        db.register_struct("WideStats", wide_fields)?;
+        assert_eq!(
+            db.schema_by_name("WideStats").unwrap().index_width(),
+            FieldIndexWidth::U16
+        );
     }
 
-    // 4. Open read-only via zero-copy mmap, verify hashes, and decode typed structs
+    // 5. Open read-only via zero-copy mmap, verify hashes, and decode typed structs
     let mut ro = BinForge::open_mmap(&path, Some(key))?;
     assert!(ro.verify_struct("acc_1")?);
     assert!(ro.verify_field("acc_1", "password_hash")?);
@@ -63,7 +72,7 @@ fn main() -> binforge::BFResult<()> {
     let loaded_alice: Account = ro.get("acc_1")?;
     println!("Typed Account acc_1: {loaded_alice:?}");
 
-    // 5. Parallel full-archive read via rayon
+    // 6. Parallel full-archive read via rayon
     let all_entries = ro.get_all()?;
     println!("Parallel get_all loaded {} records", all_entries.len());
 

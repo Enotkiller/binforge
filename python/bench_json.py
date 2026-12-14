@@ -7,6 +7,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from binforge import BinForge, Record
 
@@ -174,7 +175,7 @@ def main() -> None:
             with BinForge.create(str(struct_path), struct_mode=True) as db:
                 db.register_struct("Player", ["id", "name", "hp", "pos", "inventory"])
                 db.register_struct("WorldState", ["tick", "weather", "players_online"])
-                batch = {
+                batch: dict[str, Any] = {
                     k: {
                         "id": p.id,
                         "name": p.name,
@@ -216,7 +217,7 @@ def main() -> None:
                         "players_online": Record.u16(),
                     },
                 )
-                batch = {
+                batch: dict[str, Any] = {
                     k: {
                         "id": Record.u16(p.id),
                         "name": p.name,
@@ -258,7 +259,7 @@ def main() -> None:
                         "players_online": Record.u16(),
                     },
                 )
-                batch = {
+                batch: dict[str, Any] = {
                     k: {
                         "id": Record.u16(p.id),
                         "name": p.name,

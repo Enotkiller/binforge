@@ -10,7 +10,14 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         db_path = str(Path(tmp) / "game_save.bfrg")
 
-        with BinForge.create(db_path, cipher_key=key) as db:
+        with BinForge.create(
+            db_path,
+            cipher_key=key,
+            custom_magic=b"GAME",
+            global_compress=True,
+            global_encrypt=True,
+            has_global_hash=True,
+        ) as db:
             db["player_name"] = "Arthur"
             db["hp"] = Record(100).capacity(64).hash()
 
@@ -28,8 +35,11 @@ def main():
                 },
                 default_opts=Record().compress(),
             )
+            db.seal()
 
         with BinForge.open_mmap(db_path, cipher_key=key) as ro:
+            assert ro.custom_magic == b"GAME"
+            assert ro.verify_global_hash()
             print("Player:", ro["player_name"])
             print("HP:", ro["hp"], "| Verified:", ro.verify("hp"))
             print(

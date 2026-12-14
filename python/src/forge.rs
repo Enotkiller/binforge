@@ -23,19 +23,17 @@ use crate::record::PyRecord;
 const PARALLEL_BATCH_THRESHOLD: usize = 512;
 
 /// Cached metadata for a registered Python class (`@dataclass` / annotated type)
-/// enabling O(1) lookup without string-matching field names on every object.
+/// enabling O(1) lookup without string-matching field names or HashMap lookups on every object.
 struct CachedClassSchema {
-    schema_id: u16,
     schema_name: String,
-    fields: Vec<(String, Py<PyString>)>,
+    fields: Vec<(String, Py<PyString>, Option<ValueType>)>,
 }
 
 /// Intermediate pure-Rust representation of a record extracted under the GIL,
-/// ready for parallel (`rayon`) type coercion and struct field packing.
+/// ready for single-pass or parallel (`rayon`) struct field packing.
 enum PendingItem {
     Ready(Value, Option<EntryOptions>),
     StructFields {
-        schema_id: u16,
         schema_name: String,
         fields: Vec<(String, Value, Option<EntryOptions>)>,
         entry_opts: Option<EntryOptions>,
@@ -59,6 +57,7 @@ pub struct PyBinForge {
 }
 
 impl PyBinForge {
+    #[inline]
     fn rw(&mut self) -> PyResult<&mut CoreBinForge<File>> {
         match &mut self.engine {
             Engine::ReadWrite(bf) => Ok(bf),
@@ -71,7 +70,8 @@ impl PyBinForge {
 
     /// Fast O(1) extraction of a Python object into a pure-Rust `PendingItem` under the GIL.
     fn extract_pending_item(&self, obj: &Bound<'_, PyAny>) -> PyResult<PendingItem> {
-        if let Ok(rec) = obj.extract::<PyRecord>() {
+        if obj.is_instance_of::<PyRecord>() {
+            let rec: PyRecord = obj.extract()?;
             if let Some(raw) = &rec.raw_obj {
                 let mut inner = self.extract_pending_item(raw.bind(obj.py()))?;
                 match &mut inner {
@@ -88,9 +88,10 @@ impl PyBinForge {
         if let Some(cached) = self.class_schemas.get(&type_ptr) {
             let py = obj.py();
             let mut fields = Vec::with_capacity(cached.fields.len());
-            for (fname, py_fname) in &cached.fields {
+            for (fname, py_fname, target_type) in &cached.fields {
                 let fval = obj.getattr(py_fname.bind(py))?;
-                let (val, opts) = if let Ok(rec) = fval.extract::<PyRecord>() {
+                let (mut val, opts) = if fval.is_instance_of::<PyRecord>() {
+                    let rec: PyRecord = fval.extract()?;
                     let inner = if let Some(raw) = &rec.raw_obj {
                         self.pack_obj_or_value_imm(raw.bind(py))?
                     } else {
@@ -100,10 +101,12 @@ impl PyBinForge {
                 } else {
                     (self.pack_obj_or_value_imm(&fval)?, None)
                 };
+                if let Some(t) = target_type {
+                    val = coerce_value_type(val, *t)?;
+                }
                 fields.push((fname.clone(), val, opts));
             }
             return Ok(PendingItem::StructFields {
-                schema_id: cached.schema_id,
                 schema_name: cached.schema_name.clone(),
                 fields,
                 entry_opts: None,
@@ -153,7 +156,8 @@ impl PyBinForge {
                 if let Some((schema_id, schema_name)) = matched_schema {
                     let mut fields = Vec::with_capacity(pairs.len());
                     for (fname, fval) in pairs {
-                        let (val, opts) = if let Ok(rec) = fval.extract::<PyRecord>() {
+                        let (mut val, opts) = if fval.is_instance_of::<PyRecord>() {
+                            let rec: PyRecord = fval.extract()?;
                             let inner = if let Some(raw) = &rec.raw_obj {
                                 self.pack_obj_or_value_imm(raw.bind(fval.py()))?
                             } else {
@@ -163,10 +167,14 @@ impl PyBinForge {
                         } else {
                             (self.pack_obj_or_value_imm(&fval)?, None)
                         };
+                        if let Some(&target_type) =
+                            self.field_types.get(&(schema_id, fname.clone()))
+                        {
+                            val = coerce_value_type(val, target_type)?;
+                        }
                         fields.push((fname, val, opts));
                     }
                     return Ok(PendingItem::StructFields {
-                        schema_id,
                         schema_name,
                         fields,
                         entry_opts: None,
@@ -181,6 +189,7 @@ impl PyBinForge {
         ))
     }
 
+    #[inline]
     fn finalize_pending_item(&self, item: PendingItem) -> PyResult<Entry> {
         match item {
             PendingItem::Ready(val, opts) => Ok(Entry {
@@ -188,24 +197,19 @@ impl PyBinForge {
                 options: opts,
             }),
             PendingItem::StructFields {
-                schema_id,
                 schema_name,
                 fields,
                 entry_opts,
             } => {
-                let mut entries = Vec::with_capacity(fields.len());
-                for (fname, mut val, opts) in fields {
-                    if let Some(&target_type) = self.field_types.get(&(schema_id, fname.clone())) {
-                        val = coerce_value_type(val, target_type)?;
-                    }
-                    entries.push((
+                let entries = fields.into_iter().map(|(fname, val, opts)| {
+                    (
                         fname,
                         Entry {
                             value: val,
                             options: opts,
                         },
-                    ));
-                }
+                    )
+                });
 
                 let val = match &self.engine {
                     Engine::ReadWrite(bf) => bf
@@ -227,47 +231,67 @@ impl PyBinForge {
         Ok(self.finalize_pending_item(pending)?.value)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn prepare_item(
         key: String,
         item: PendingItem,
         schemas: &HashMap<u16, StructSchema>,
         struct_mode: bool,
         cipher_key: Option<&[u8; 32]>,
-        field_types: &HashMap<(u16, String), ValueType>,
         def: &EntryOptions,
     ) -> Result<(String, Value, EntryOptions), String> {
         match item {
             PendingItem::Ready(v, opts) => Ok((key, v, opts.unwrap_or_else(|| def.clone()))),
             PendingItem::StructFields {
-                schema_id,
                 schema_name,
                 fields,
                 entry_opts,
             } => {
-                let mut coerced_entries = Vec::with_capacity(fields.len());
-                for (fname, mut val, opts) in fields {
-                    if let Some(&target_type) = field_types.get(&(schema_id, fname.clone())) {
-                        val = coerce_value_type(val, target_type).map_err(|e| e.to_string())?;
-                    }
-                    coerced_entries.push((
+                let entries = fields.into_iter().map(|(fname, val, opts)| {
+                    (
                         fname,
                         Entry {
                             value: val,
                             options: opts,
                         },
-                    ));
-                }
+                    )
+                });
                 let struct_val = CoreBinForge::<Cursor<Vec<u8>>>::build_struct_with_key(
                     schemas,
                     struct_mode,
                     cipher_key,
                     &schema_name,
-                    coerced_entries,
+                    entries,
                 )
                 .map_err(|e| e.to_string())?;
                 Ok((key, struct_val, entry_opts.unwrap_or_else(|| def.clone())))
             }
+        }
+    }
+
+    fn get_required<'py>(&mut self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+        match &mut self.engine {
+            Engine::ReadOnlyMmap(bf) => {
+                let (val_type, raw_cow) = bf.unpack_one_raw(key).map_err(to_py_err)?;
+                let schemas = bf.schemas();
+                let interned = build_interned_fields(py, schemas);
+                let mut reader = SliceReader::new(&raw_cow);
+                decode_slice_to_py(
+                    py,
+                    &mut reader,
+                    val_type,
+                    schemas,
+                    &interned,
+                    self.cipher_key.as_ref(),
+                )
+            }
+            Engine::ReadWrite(bf) => {
+                let val = bf.get_value(key).map_err(to_py_err)?;
+                let schemas = bf.schemas();
+                let interned = build_interned_fields(py, schemas);
+                value_to_py(py, val, schemas, &interned, self.cipher_key.as_ref())
+            }
+            Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
         }
     }
 }
@@ -406,7 +430,7 @@ impl PyBinForge {
         field_capacity: Option<u64>,
     ) -> PyResult<u16> {
         let mut opts_map: HashMap<String, EntryOptions> = HashMap::new();
-        let mut typed_fields: Vec<(String, ValueType)> = Vec::new();
+        let mut typed_map: HashMap<String, ValueType> = HashMap::new();
 
         if let Some(dict) = field_opts {
             for (k, v) in dict.iter() {
@@ -414,7 +438,7 @@ impl PyBinForge {
                 let rec = v.extract::<PyRecord>()?;
                 opts_map.insert(fname.clone(), rec.opts);
                 if rec.value.val_type() != ValueType::Null {
-                    typed_fields.push((fname, rec.value.val_type()));
+                    typed_map.insert(fname, rec.value.val_type());
                 }
             }
         }
@@ -445,9 +469,15 @@ impl PyBinForge {
             }
         };
 
-        let cached_fields: Vec<(String, Py<PyString>)> = field_names
+        let cached_fields: Vec<(String, Py<PyString>, Option<ValueType>)> = field_names
             .iter()
-            .map(|f| (f.clone(), PyString::intern(py, f).unbind()))
+            .map(|f| {
+                (
+                    f.clone(),
+                    PyString::intern(py, f).unbind(),
+                    typed_map.get(f).copied(),
+                )
+            })
             .collect();
 
         let paired: Vec<(String, EntryOptions)> = field_names
@@ -468,14 +498,13 @@ impl PyBinForge {
             self.class_schemas.insert(
                 ptr,
                 CachedClassSchema {
-                    schema_id: sid,
                     schema_name: name,
                     fields: cached_fields,
                 },
             );
         }
 
-        for (fname, vtype) in typed_fields {
+        for (fname, vtype) in typed_map {
             self.field_types.insert((sid, fname), vtype);
         }
 
@@ -500,7 +529,8 @@ impl PyBinForge {
         let mut field_entries = Vec::with_capacity(fields.len());
         for (k, v) in fields.iter() {
             let fname = k.extract::<String>()?;
-            let (mut val, fopts) = if let Ok(rec) = v.extract::<PyRecord>() {
+            let (mut val, fopts) = if v.is_instance_of::<PyRecord>() {
+                let rec: PyRecord = v.extract()?;
                 let inner = if let Some(raw) = &rec.raw_obj {
                     self.pack_obj_or_value_imm(raw.bind(v.py()))?
                 } else {
@@ -562,7 +592,8 @@ impl PyBinForge {
             .map_err(to_py_err)
     }
 
-    /// Batch-inserts dictionary entries, using `rayon` outside the GIL for large batches.
+    /// Batch-inserts dictionary entries, using `rayon` outside the GIL for large batches
+    /// and coalescing disk writes in the core engine.
     #[pyo3(signature = (entries, default_opts = None))]
     fn set_many(
         &mut self,
@@ -590,11 +621,10 @@ impl PyBinForge {
             raw_batch.push((key, item));
         }
 
-        let field_types = &self.field_types;
         let cipher_key = self.cipher_key;
         let struct_mode = self.struct_mode;
 
-        // Phase 2: parallel type coercion & struct packing via rayon for larger batches
+        // Phase 2: parallel struct packing via rayon for larger batches
         let prepared_batch: Result<Vec<(String, Value, EntryOptions)>, String> =
             if raw_batch.len() >= PARALLEL_BATCH_THRESHOLD {
                 py.detach(|| {
@@ -607,7 +637,6 @@ impl PyBinForge {
                                 &schemas_snapshot,
                                 struct_mode,
                                 cipher_key.as_ref(),
-                                field_types,
                                 &def,
                             )
                         })
@@ -623,7 +652,6 @@ impl PyBinForge {
                             &schemas_snapshot,
                             struct_mode,
                             cipher_key.as_ref(),
-                            field_types,
                             &def,
                         )
                     })
@@ -631,11 +659,17 @@ impl PyBinForge {
             };
 
         let prepared = prepared_batch.map_err(PyValueError::new_err)?;
-        let bf = self.rw()?;
-        for (key, val, opts) in prepared {
-            bf.set_with(&key, val, opts).map_err(to_py_err)?;
-        }
-        Ok(())
+        let entries_iter = prepared.into_iter().map(|(k, v, o)| {
+            (
+                k,
+                Entry {
+                    value: v,
+                    options: Some(o),
+                },
+            )
+        });
+
+        self.rw()?.set_many(entries_iter, def).map_err(to_py_err)
     }
 
     #[pyo3(signature = (key, file_path, opts = None))]
@@ -678,60 +712,86 @@ impl PyBinForge {
         }
     }
 
-    fn get<'py>(&mut self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        match &mut self.engine {
-            Engine::ReadOnlyMmap(bf) => {
-                let (val_type, raw_cow) = bf.unpack_one_raw(key).map_err(to_py_err)?;
-                let schemas = bf.schemas();
-                let interned = build_interned_fields(py, schemas);
-                let mut reader = SliceReader::new(&raw_cow);
-                decode_slice_to_py(
-                    py,
-                    &mut reader,
-                    val_type,
-                    schemas,
-                    &interned,
-                    self.cipher_key.as_ref(),
-                )
-            }
-            Engine::ReadWrite(bf) => {
-                let val = bf.get_value(key).map_err(to_py_err)?;
-                value_to_py(py, val)
-            }
-            Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &mut self,
+        py: Python<'py>,
+        key: &str,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let is_missing = match &self.engine {
+            Engine::ReadOnlyMmap(bf) => !bf.contains(key),
+            Engine::ReadWrite(bf) => !bf.contains(key),
+            Engine::Closed => return Err(PyRuntimeError::new_err("Archive is already closed")),
+        };
+
+        if is_missing {
+            return Ok(default.unwrap_or_else(|| py.None().into_bound(py)));
         }
+
+        self.get_required(py, key)
     }
 
     /// Reads all records in a single zero-copy pass directly into Python objects
-    /// (with parallel decompression/decryption via `rayon` in `open_mmap` mode).
+    /// (with parallel decompression/decryption via `rayon` when compressed/encrypted records exist).
     fn get_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         match &mut self.engine {
             Engine::ReadOnlyMmap(bf) => {
-                let raw_entries = bf.unpack_all_raw().map_err(to_py_err)?;
+                let slice = bf.mmap_slice();
                 let schemas = bf.schemas();
                 let interned = build_interned_fields(py, schemas);
                 let cipher_key = self.cipher_key;
 
                 let dict = PyDict::new(py);
-                for (key, val_type, raw_cow) in raw_entries {
-                    let mut reader = SliceReader::new(&raw_cow);
-                    let val_obj = decode_slice_to_py(
-                        py,
-                        &mut reader,
-                        val_type,
-                        schemas,
-                        &interned,
-                        cipher_key.as_ref(),
-                    )?;
-                    dict.set_item(PyString::new(py, key), val_obj)?;
+                if !bf.has_packed_records() {
+                    for (key, val_type, offset, stored_size) in bf.iter_raw_records() {
+                        let start = offset as usize;
+                        let end = start + stored_size as usize;
+                        if end > slice.len() {
+                            return Err(PyValueError::new_err(format!(
+                                "Record '{key}' exceeds archive bounds"
+                            )));
+                        }
+                        let mut reader = SliceReader::new(&slice[start..end]);
+                        let val_obj = decode_slice_to_py(
+                            py,
+                            &mut reader,
+                            val_type,
+                            schemas,
+                            &interned,
+                            cipher_key.as_ref(),
+                        )?;
+                        dict.set_item(PyString::new(py, key), val_obj)?;
+                    }
+                } else {
+                    let raw_entries = bf.unpack_all_raw().map_err(to_py_err)?;
+                    for (key, val_type, raw_cow) in raw_entries {
+                        let mut reader = SliceReader::new(&raw_cow);
+                        let val_obj = decode_slice_to_py(
+                            py,
+                            &mut reader,
+                            val_type,
+                            schemas,
+                            &interned,
+                            cipher_key.as_ref(),
+                        )?;
+                        dict.set_item(PyString::new(py, key), val_obj)?;
+                    }
                 }
                 Ok(dict)
             }
             Engine::ReadWrite(bf) => {
                 let all_map = bf.get_all_seq().map_err(to_py_err)?;
+                let schemas = bf.schemas();
+                let interned = build_interned_fields(py, schemas);
+                let cipher_key = self.cipher_key;
+
                 let dict = PyDict::new(py);
                 for (k, v) in all_map {
-                    dict.set_item(k, value_to_py(py, v)?)?;
+                    dict.set_item(
+                        k,
+                        value_to_py(py, v, schemas, &interned, cipher_key.as_ref())?,
+                    )?;
                 }
                 Ok(dict)
             }
@@ -768,10 +828,17 @@ impl PyBinForge {
                 Ok(dict)
             }
             Engine::ReadWrite(bf) => {
+                let schemas = bf.schemas().clone();
+                let interned = build_interned_fields(py, &schemas);
+                let cipher_key = self.cipher_key;
+
                 let dict = PyDict::new(py);
                 for k in keys {
                     let v = bf.get_value(&k).map_err(to_py_err)?;
-                    dict.set_item(k, value_to_py(py, v)?)?;
+                    dict.set_item(
+                        k,
+                        value_to_py(py, v, &schemas, &interned, cipher_key.as_ref())?,
+                    )?;
                 }
                 Ok(dict)
             }
@@ -839,7 +906,7 @@ impl PyBinForge {
     }
 
     fn __getitem__<'py>(&mut self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        self.get(py, key)
+        self.get_required(py, key)
     }
 
     fn __setitem__(&mut self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -851,6 +918,22 @@ impl PyBinForge {
             return Err(PyKeyError::new_err(key.to_string()));
         }
         Ok(())
+    }
+
+    fn __contains__(&self, key: &str) -> PyResult<bool> {
+        match &self.engine {
+            Engine::ReadWrite(bf) => Ok(bf.contains(key)),
+            Engine::ReadOnlyMmap(bf) => Ok(bf.contains(key)),
+            Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
+        }
+    }
+
+    fn __len__(&self) -> PyResult<usize> {
+        match &self.engine {
+            Engine::ReadWrite(bf) => Ok(bf.len()),
+            Engine::ReadOnlyMmap(bf) => Ok(bf.len()),
+            Engine::Closed => Err(PyRuntimeError::new_err("Archive is already closed")),
+        }
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

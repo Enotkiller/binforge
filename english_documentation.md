@@ -3,19 +3,20 @@
 ## Table of Contents
 1. [Architecture & Binary Format](#architecture--binary-format)
 2. [Storage Modes: Map Mode vs Struct Mode](#storage-modes-map-mode-vs-struct-mode)
-3. [Entry & Field Options](#entry--field-options)
-4. [Rust API Guide](#rust-api-guide)
-5. [Python API Guide](#python-api-guide)
-6. [Parallel Zero-Copy `mmap` Reads](#parallel-zero-copy-mmap-reads)
+3. [Global TOC Compression, Encryption & Sealing](#global-toc-compression-encryption--sealing)
+4. [Entry, Field & Typed Primitive Options](#entry-field--typed-primitive-options)
+5. [Rust API Guide](#rust-api-guide)
+6. [Python API Guide](#python-api-guide)
+7. [Parallel Zero-Copy `mmap` Reads](#parallel-zero-copy-mmap-reads)
 
 ---
 
 ## Architecture & Binary Format
 
 A BinForge archive (`.bfrg`) consists of three contiguous regions:
-1. **Header (24+ bytes)**: Magic bytes (`BFRG`), format version, `HeadFlags`, `table_offset`, `table_size`, plus optional custom magic bytes or global encryption nonce.
+1. **Header (24–40 bytes)**: Magic bytes (`BFRG`), format version, `HeadFlags` (2 bytes), `table_offset` (8 bytes), `table_size` (8 bytes), plus optional `custom_magic` (4 bytes) and `global_nonce` (12 bytes when `global_encrypt` is enabled).
 2. **Data Region**: Packed binary payloads for records, files, directories, and structs. Records with `capacity` include trailing zero-padding to allow in-place updates without shifting subsequent records.
-3. **Table of Contents (TOC)**: Stored at `table_offset`. Contains registered `StructSchema` definitions (when `struct_mode` is enabled) and the key-to-offset `Record` index.
+3. **Table of Contents (TOC)**: Stored at `table_offset`. Optionally prefixed with a 32-byte `global_hash` (SHA-256), followed by registered `StructSchema` definitions (when `struct_mode` is enabled) and the key-to-offset `Record` index. The TOC body can be globally compressed with Zstd and encrypted with AES-256-GCM.
 
 ---
 
@@ -34,11 +35,22 @@ A BinForge archive (`.bfrg`) consists of three contiguous regions:
   - `<= 4,294,967,295` fields $\rightarrow$ `u32` (4 bytes)
   - `> 4,294,967,295` fields $\rightarrow$ `u64` (8 bytes)
 - **Schema `field_capacity`**: You can pre-allocate a larger index width (e.g., `field_capacity = 256` reserves `u16` indices even if the struct initially has 5 fields). If an existing schema is updated with more fields than its current index width supports, BinForge automatically upgrades the width and re-encodes existing records of that schema.
-- **Zero-Overhead Inline Fields**: Fields without per-field `compress`, `encrypt`, `hash`, or `capacity` options are written inline immediately after the numeric field index and type tag—omitting the 10-byte `OptionsMask` and `stored_size` header.
+- **Zero-Overhead Inline Fields**: Fields without per-field `compress`, `encrypt`, `hash`, or `capacity` options are written inline immediately after the numeric field index and type tag—omitting the `OptionsMask` and `stored_size` header.
 
 ---
 
-## Entry & Field Options
+## Global TOC Compression, Encryption & Sealing
+
+In addition to per-record options, BinForge supports archive-wide Table of Contents protection and custom file identification via `HeadFlags`:
+
+- **`global_compress`**: Compresses the entire serialized TOC (schemas + key index) with Zstd.
+- **`global_encrypt`**: Encrypts the TOC with AES-256-GCM using a fresh 96-bit `global_nonce` stored in the file header on every flush/seal.
+- **`has_global_hash`**: Stores a canonical 32-byte SHA-256 digest of the TOC. Calling `seal()` computes the global hash and flushes the archive; calling `verify_global_hash()` verifies TOC integrity upon opening.
+- **`custom_magic`**: Embeds a 4-byte application signature (e.g., `b"GAME"` or `b"CFG1"`) in the header, accessible via `custom_magic()`.
+
+---
+
+## Entry, Field & Typed Primitive Options
 
 Options can be applied to top-level records, individual struct fields, or entire struct schemas:
 
@@ -50,26 +62,37 @@ Options can be applied to top-level records, individual struct fields, or entire
 | **Capacity** | `.with_capacity(bytes)` | `.capacity(bytes)` | Reserves fixed byte space on disk for fast in-place updates without shifting trailing data. |
 | **Append-Only** | `.append_only()` | `.append_only()` | Appends grown updates to the end of the data region instead of shifting; reclaim space with `compact()`. |
 | **No Inherit** | `.no_inherit()` | `.no_inherit()` | Prevents overwriting an existing key from inheriting its previous `compress`/`encrypt`/`hash`/`capacity` flags. |
+| **Typed Primitives** | Native Rust types (`u8`, `u16`, `f32`, ...) | `Record.u8()`, `Record.u16()`, `Record.f32()`, ... | Encodes Python `int`/`float` into exact fixed-width binary scalars instead of 64-bit defaults (`compact_ints=True` auto-packs small ints). |
 
 ---
 
 ## Rust API Guide
 
-### 1. Opening & Creating Archives
+### 1. Opening, Creating & Sealing Archives
 
 ```rust
 use binforge::{BinForge, HeadFlags};
 
 let key = [0x42u8; 32]; // Optional 256-bit AES-GCM key
 
-// Create a new read-write file
-let mut db = BinForge::create_file("data.bfrg", HeadFlags::default(), Some(key))?;
+// Create a new read-write file with global TOC compression, encryption, and custom magic
+let flags = HeadFlags {
+    struct_mode: true,
+    global_compress: true,
+    global_encrypt: true,
+    has_global_hash: true,
+    has_custom_magic: true,
+};
+let mut db = BinForge::create_file_with_magic("data.bfrg", flags, Some(key), Some(*b"APP1"))?;
+db.seal()?;
 
 // Open an existing file in read-write mode
 let mut rw = BinForge::open_file("data.bfrg", Some(key))?;
+assert!(rw.verify_global_hash()?);
 
 // Open an existing file in zero-copy read-only mmap mode
 let mut ro = BinForge::open_mmap("data.bfrg", Some(key))?;
+assert_eq!(ro.custom_magic(), Some(b"APP1"));
 ```
 
 ### 2. Derived Structs (`#[derive(Struct)]`)
@@ -78,6 +101,7 @@ let mut ro = BinForge::open_mmap("data.bfrg", Some(key))?;
 use binforge::{BinForge, EntryOptions, HeadFlags, RegisterStructExt, Struct};
 
 #[derive(Struct, Debug, PartialEq)]
+#[binforge(field_capacity = 255)]
 struct User {
     id: u64,
     #[binforge(capacity = 64)]
@@ -91,8 +115,8 @@ struct User {
 let key = [0x11u8; 32];
 let mut db = BinForge::create_file("users.bfrg", HeadFlags::default(), Some(key))?;
 
-// Register schema with u8 field indices (up to 255 fields)
-db.register_type_with_capacity::<User>(255)?;
+// Register schema with u8 field indices (up to 255 fields via #[binforge(field_capacity = 255)])
+db.register_type::<User>()?;
 
 let user = User {
     id: 1,
@@ -115,7 +139,6 @@ let loaded: User = ro.get("user:1")?;
 ### 3. Batch Writes, Files & Directories
 
 ```rust
-use std::collections::HashMap;
 use binforge::{Entry, EntryOptions};
 
 // Parallel batch write via rayon
@@ -142,25 +165,37 @@ db.truncate_to_table()?;
 
 ## Python API Guide
 
-### 1. Opening & Creating Archives
+### 1. Opening, Creating & Sealing Archives
 
 ```python
 from binforge import BinForge, Record
 
 key = b"0123456789abcdef0123456789abcdef"  # 32 bytes
 
-# Create / open read-write
-with BinForge.create("data.bfrg", cipher_key=key, struct_mode=True) as db:
+# Create / open read-write with global TOC protection and compact integer packing
+with BinForge.create(
+    "data.bfrg",
+    cipher_key=key,
+    struct_mode=True,
+    compact_ints=True,
+    global_compress=True,
+    global_encrypt=True,
+    has_global_hash=True,
+    custom_magic=b"APP1",
+) as db:
     db["greeting"] = "Hello, world!"
     db["counter"] = Record(1).capacity(64).hash()
     db["counter"] = 2  # Inherits capacity(64) and hash()
+    db.seal()
 
 # Open read-only mmap
 with BinForge.open_mmap("data.bfrg", cipher_key=key) as ro:
+    assert ro.custom_magic == b"APP1"
+    assert ro.verify_global_hash()
     print(ro["greeting"], ro["counter"], ro.verify("counter"))
 ```
 
-### 2. Struct Mode with `@dataclass` and `Field[T]`
+### 2. Struct Mode with `@dataclass`, `Field[T]` & Typed Primitives
 
 ```python
 from dataclasses import dataclass
@@ -169,6 +204,7 @@ from binforge import BinForge, Field, Record
 @dataclass
 class Account:
     id: int
+    level: int
     username: Field[str]
     password_hash: str
     inventory: Field[list[int]]
@@ -178,9 +214,11 @@ with BinForge.create("accounts.bfrg", cipher_key=key, struct_mode=True) as db:
     db.register_struct(
         Account,
         field_opts={
+            "id": Record.u32(),
+            "level": Record.u8(),
             "username": Record().capacity(64),
             "password_hash": Record().encrypt().hash(),
-            "inventory": Record().compress(),
+            "inventory": Record.u16().compress(),
         },
         field_capacity=255,
     )
@@ -188,6 +226,7 @@ with BinForge.create("accounts.bfrg", cipher_key=key, struct_mode=True) as db:
     db["acc_1"] = Record(
         Account(
             id=1,
+            level=42,
             username=Record("Alice").hash(),
             password_hash="argon2id$hash",
             inventory=[10, 20, 30],
@@ -234,6 +273,6 @@ When an archive is opened with `open_mmap`, BinForge maps the file directly into
   - `ro.get_all()?` — decodes every record in the archive in parallel across CPU cores using `rayon`.
   - `ro.get_many(["k1", "k2"])?` — decodes a subset of keys in parallel using `rayon`.
 - **Python**:
-  - `ro["key"]` / `ro.get("key")` — single key lookup.
+  - `ro["key"]` / `ro.get("key", default=None)` — single key lookup.
   - `ro.get_all()` — returns a `dict[str, Any]` decoded in parallel in Rust via `rayon`.
   - `ro.get_many(["k1", "k2"])` — returns a `dict[str, Any]` for the requested keys in parallel.

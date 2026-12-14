@@ -8,6 +8,11 @@ use sha2::{Digest, Sha256};
 use crate::error::{BFResult, BinForgeError};
 use crate::types::{EntryOptions, OptionsMask};
 
+/// Generates a fresh cryptographically secure 96-bit nonce for AES-256-GCM.
+pub fn generate_global_nonce() -> [u8; 12] {
+    Nonce::<Aes256Gcm>::generate().into()
+}
+
 pub fn pack_entry(
     raw: &[u8],
     opts: &EntryOptions,

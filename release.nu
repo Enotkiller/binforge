@@ -1,11 +1,10 @@
 #!/usr/bin/env nu
 
 def main [
-    new_version: string, # Новая версия (например: 0.1.0-alpha.6 или v0.1.0-alpha.6)
+    new_version: string, # Новая версия (например: 1.0.0 или v1.0.0)
     --message (-m): string = "", # Опциональное сообщение коммита
     --dry-run # Проверить без коммита и git push
 ] {
-    # Убираем префикс 'v', если передали 'v0.1.0-alpha.6'
     let ver = ($new_version | str trim --left --char 'v')
 
     let files = [
@@ -14,6 +13,7 @@ def main [
         "derive/Cargo.toml"
         "python/Cargo.toml"
         "python/pyproject.toml"
+        "README.md"
     ] | where { $in | path exists }
 
     if ($files | is-empty) {
@@ -30,13 +30,30 @@ def main [
 
     print $"Обновление версии: ($old_version) -> ($ver)"
 
+    let escaped_old = ($old_version | str replace --all "." "\\.")
+
     for f in $files {
-        open --raw $f | str replace --all $old_version $ver | save -f $f
+        let raw = (open --raw $f)
+        let updated = if ($f == "README.md") {
+            $raw
+            | str replace --all --regex ('binforge = "' + $escaped_old + '"') $'binforge = "($ver)"'
+            | str replace --all --regex ('v' + $escaped_old + '\b') $'v($ver)'
+        } else {
+            $raw
+            | str replace --all --regex ('(?m)^(\s*version\s*=\s*)"' + $escaped_old + '"') $'${1}"($ver)"'
+            | str replace --all --regex ('(binforge-derive\s*=\s*\{[^}]*version\s*=\s*)"' + $escaped_old + '"') $'${1}"($ver)"'
+        }
+        $updated | save -f $f
         print $"  [OK] ($f)"
     }
 
     print "Обновление Cargo.lock..."
     cargo update --workspace
+
+    if ("python/uv.lock" | path exists) {
+        print "Обновление python/uv.lock..."
+        do { cd python; uv lock }
+    }
 
     if $dry_run {
         print $"Dry-run завершён. Файлы обновлены до ($ver), git push пропущен."
@@ -50,12 +67,12 @@ def main [
     }
 
     let tag_name = $"v($ver)"
+    let branch = (git rev-parse --abbrev-ref HEAD | str trim)
 
     git add .
     git commit -m $commit_msg
-    git push origin master
-    git tag $tag_name
-    git push origin $tag_name
+    git tag -a $tag_name -m $commit_msg
+    git push origin $branch $tag_name
 
-    print $"Релиз ($tag_name) успешно отправлен!"
+    print $"Релиз ($tag_name) успешно отправлен в ветку ($branch)!"
 }
