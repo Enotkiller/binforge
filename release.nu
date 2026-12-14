@@ -34,9 +34,39 @@ def main [
     }
     let old_version = (open $source_file | get package.version)
     let tag_exists = ((git tag -l $tag_name | str trim) == $tag_name)
+    let branch = (git rev-parse --abbrev-ref HEAD | str trim)
 
     if $old_version == $ver and $tag_exists and not $commit_only {
         print $"Версия ($ver) и тег ($tag_name) уже существуют."
+        let answer = (input $"Закоммитить текущие изменения и принудительно переставить тег ($tag_name) в ($branch)? [y/N]: " | str trim | str downcase)
+
+        if $answer not-in ["y", "yes", "д", "да"] {
+            print "Отменено."
+            return
+        }
+
+        if $dry_run {
+            print $"Dry-run: перестановка тега ($tag_name) и git push -f пропущены."
+            return
+        }
+
+        let commit_msg = if ($message | is-empty) {
+            $"chore: re-release ($tag_name)"
+        } else {
+            $message
+        }
+        let tag_msg = $"chore: bump version to ($tag_name)"
+
+        git add .
+        if not ((git diff --cached --quiet | complete).exit_code == 0) {
+            git commit -m $commit_msg
+        }
+
+        git tag -f -a $tag_name -m $tag_msg
+        git push origin $branch
+        git push -f origin $tag_name
+
+        print $"Тег ($tag_name) успешно переставлен и отправлен в ($branch)!"
         return
     }
 
@@ -90,15 +120,12 @@ def main [
     }
 
     let commit_msg = if ($message | is-empty) {
-        $"chore: bump version to v($ver)"
+        $"chore: bump version to ($tag_name)"
     } else {
         $message
     }
 
-    let branch = (git rev-parse --abbrev-ref HEAD | str trim)
-
     git add .
-    # Делаем коммит, только если есть незакоммиченные изменения (на случай если их закоммитили вручную после --dry-run)
     if not ((git diff --cached --quiet | complete).exit_code == 0) {
         git commit -m $commit_msg
     }

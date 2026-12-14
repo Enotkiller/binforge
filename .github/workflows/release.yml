@@ -17,16 +17,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
       - name: Publish binforge-derive to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN_DERIVE || secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --package binforge-derive --locked
-      - name: Wait for crates.io index propagation
-        run: sleep 30
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if cargo search binforge-derive --limit 1 | grep -q "^binforge-derive = \"$VER\""; then
+            echo "binforge-derive@$VER already published on crates.io, skipping."
+          else
+            cargo publish --package binforge-derive --locked
+            sleep 30
+          fi
+
       - name: Publish binforge to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --package binforge --locked
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if cargo search binforge --limit 1 | grep -q "^binforge = \"$VER\""; then
+            echo "binforge@$VER already published on crates.io, skipping."
+          else
+            cargo publish --package binforge --locked
+          fi
 
   build-wheels:
     name: Wheels (${{ matrix.target }}, py${{ matrix.python }})
@@ -104,3 +117,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+          skip-existing: true

@@ -21,7 +21,7 @@ Add `binforge` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-binforge = "1.0.5"
+binforge = "1.0.6"
 ```
 
 ```rust
