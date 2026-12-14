@@ -19,7 +19,7 @@ Add `binforge` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-binforge = "1.0.0"
+binforge = "1.0.1"
 ```
 
 ```rust

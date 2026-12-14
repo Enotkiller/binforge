@@ -1,0 +1,4 @@
+name = "BinForge"
+grammar = "json"
+path_suffixes = ["bfrg-view"]
+line_comments = ["// "]

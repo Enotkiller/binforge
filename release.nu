@@ -11,8 +11,11 @@ def main [
         "Cargo.toml"
         "core/Cargo.toml"
         "derive/Cargo.toml"
+        "lsp/Cargo.toml"
         "python/Cargo.toml"
         "python/pyproject.toml"
+        "zed-extension/Cargo.toml"
+        "zed-extension/extension.toml"
         "README.md"
     ] | where { $in | path exists }
 
@@ -20,7 +23,13 @@ def main [
         error make { msg: "Манифесты не найдены. Запускай скрипт из корня репозитория." }
     }
 
-    let source_file = if ("core/Cargo.toml" | path exists) { "core/Cargo.toml" } else { $files | first }
+    let source_file = if ("core/Cargo.toml" | path exists) {
+        "core/Cargo.toml"
+    } else if ("lsp/Cargo.toml" | path exists) {
+        "lsp/Cargo.toml"
+    } else {
+        $files | first
+    }
     let old_version = (open $source_file | get package.version)
 
     if $old_version == $ver {
@@ -38,10 +47,14 @@ def main [
             $raw
             | str replace --all --regex ('binforge = "' + $escaped_old + '"') $'binforge = "($ver)"'
             | str replace --all --regex ('v' + $escaped_old + '\b') $'v($ver)'
+        } else if ($f == "zed-extension/extension.toml") {
+            $raw
+            | str replace --all --regex ('(?m)^(\s*version\s*=\s*)"' + $escaped_old + '"') $'${1}"($ver)"'
         } else {
             $raw
             | str replace --all --regex ('(?m)^(\s*version\s*=\s*)"' + $escaped_old + '"') $'${1}"($ver)"'
-            | str replace --all --regex ('(binforge-derive\s*=\s*\{[^}]*version\s*=\s*)"' + $escaped_old + '"') $'${1}"($ver)"'
+            | str replace --all --regex ('(binforge(-derive|-lsp)?\s*=\s*\{[^}]*version\s*=\s*)"' + $escaped_old + '"') $'${1}"($ver)"'
+            | str replace --all --regex ('(?m)^(\s*binforge(-derive|-lsp)?\s*=\s*)"' + $escaped_old + '"') $'${1}"($ver)"'
         }
         $updated | save -f $f
         print $"  [OK] ($f)"
@@ -49,6 +62,11 @@ def main [
 
     print "Обновление Cargo.lock..."
     cargo update --workspace
+
+    if ("zed-extension/Cargo.toml" | path exists) {
+        print "Обновление zed-extension/Cargo.lock..."
+        cargo update --manifest-path zed-extension/Cargo.toml
+    }
 
     if ("python/uv.lock" | path exists) {
         print "Обновление python/uv.lock..."
