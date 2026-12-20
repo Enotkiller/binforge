@@ -1,4 +1,0 @@
-name = "BinForge View"
-grammar = "binforge_view"
-path_suffixes = ["bfrg-view"]
-line_comments = ["// "]

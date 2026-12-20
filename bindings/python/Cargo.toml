@@ -1,0 +1,15 @@
+[package]
+name = "binforge-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_binforge"
+crate-type = ["cdylib"]
+
+[dependencies]
+binforge.workspace = true
+binforge-format.workspace = true
+pyo3.workspace = true
+pyo3-stub-gen.workspace = true

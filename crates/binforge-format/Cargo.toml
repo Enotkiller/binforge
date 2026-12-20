@@ -1,0 +1,7 @@
+[package]
+name = "binforge-format"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
