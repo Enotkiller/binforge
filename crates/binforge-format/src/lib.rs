@@ -1,3 +1,9 @@
+mod codec;
+mod head;
+mod table;
+
+pub use head::{Head, MAGIC, VERSION, Widths, head_flags};
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
