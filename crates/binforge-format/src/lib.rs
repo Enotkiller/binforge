@@ -2,6 +2,7 @@ pub mod codec;
 pub mod head;
 pub mod table;
 
+pub use codec::{Bytes, Decode, Encode};
 pub use head::{Head, MAGIC, VERSION, Widths, head_flags};
 pub use table::{RecordEntry, TableView, rec_flags};
 

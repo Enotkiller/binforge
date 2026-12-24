@@ -87,8 +87,8 @@ impl Head {
         }
 
         let flags = u16::from_le_bytes(take(input, 2)?.try_into().unwrap());
-        let table_offset = u64::from_le_bytes(take(input, 2)?.try_into().unwrap());
-        let table_size = u64::from_le_bytes(take(input, 2)?.try_into().unwrap());
+        let table_offset = u64::from_le_bytes(take(input, 8)?.try_into().unwrap());
+        let table_size = u64::from_le_bytes(take(input, 8)?.try_into().unwrap());
 
         let w = take(input, 5)?;
         let widths = Widths {
