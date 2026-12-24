@@ -1,8 +1,9 @@
-mod codec;
-mod head;
-mod table;
+pub mod codec;
+pub mod head;
+pub mod table;
 
 pub use head::{Head, MAGIC, VERSION, Widths, head_flags};
+pub use table::{RecordEntry, TableView, rec_flags};
 
 use thiserror::Error;
 
