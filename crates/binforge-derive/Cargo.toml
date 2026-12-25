@@ -1,8 +1,10 @@
 [package]
 name = "binforge-derive"
+description = "Procedural derive macros (#[derive(Encode, Decode)]) for BinForge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 proc-macro = true
