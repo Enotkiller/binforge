@@ -6,10 +6,20 @@ license.workspace = true
 
 [lib]
 name = "_binforge"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "stub_gen"
+path = "src/bin/stub_gen.rs"
+required-features = ["stub-gen"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+stub-gen = ["pyo3/auto-initialize"]
 
 [dependencies]
 binforge.workspace = true
 binforge-format.workspace = true
-pyo3.workspace = true
+pyo3 = { workspace = true, default-features = false, features = ["macros", "abi3-py311"] }
 pyo3-stub-gen.workspace = true

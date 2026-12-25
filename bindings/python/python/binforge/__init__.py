@@ -1,3 +1,40 @@
-from ._binforge import Archive, Reader
+from ._binforge import Archive, ChunkIter, EntryOptions, Reader
+from .schema import (
+    decode_dataclass,
+    decode_versioned,
+    encode_dataclass,
+    encode_versioned,
+    f32,
+    f64,
+    i8,
+    i16,
+    i32,
+    i64,
+    schema_id,
+    u8,
+    u16,
+    u32,
+    u64,
+)
 
-__all__ = ["Reader", "Archive"]
+__all__ = [
+    "Archive",
+    "ChunkIter",
+    "EntryOptions",
+    "Reader",
+    "decode_dataclass",
+    "decode_versioned",
+    "encode_dataclass",
+    "encode_versioned",
+    "f32",
+    "f64",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "schema_id",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+]
