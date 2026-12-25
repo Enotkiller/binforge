@@ -179,6 +179,7 @@ cargo bench -p binforge
 # Python (vs json & pickle)
 cd bindings/python && uv run benches/compare.py
 ```
+</details>
 
 ---
 
