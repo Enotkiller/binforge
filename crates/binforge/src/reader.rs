@@ -53,11 +53,7 @@ impl Reader {
         self.get_inner(key, Some(custom_key))
     }
 
-    fn get_inner<T: Decode>(
-        &self,
-        key: &str,
-        _cipher_key: Option<&[u8; 32]>,
-    ) -> BResult<Option<T>> {
+    fn get_inner<T: Decode>(&self, key: &str, cipher_key: Option<&[u8; 32]>) -> BResult<Option<T>> {
         let table = self.table()?;
         let Some(rec) = table.find(key.as_bytes())? else {
             return Ok(None);
@@ -65,8 +61,34 @@ impl Reader {
 
         let start = rec.offset as usize;
         let end = start + rec.stored_size as usize;
-        let mut raw = &self.map[start..end];
+        let stored = &self.map[start..end];
 
-        Ok(Some(T::decode(&mut raw)?))
+        let extra = if rec.flags & binforge_format::rec_flags::HAS_EXTRA != 0 {
+            &table.extras[rec.extra_off as usize..]
+        } else {
+            &[]
+        };
+
+        let opened = crate::pipeline::open(stored, rec.flags, extra, cipher_key)?;
+        let mut cursor = opened.as_ref();
+
+        Ok(Some(T::decode(&mut cursor)?))
+    }
+
+    pub fn verify(&self, key: &str, custom_key: Option<&[u8; 32]>) -> BResult<bool> {
+        let table = self.table()?;
+        let Some(rec) = table.find(key.as_bytes())? else {
+            return Ok(false);
+        };
+
+        let stored = &self.map[rec.offset as usize..][..rec.stored_size as usize];
+        let extra = if rec.flags & binforge_format::rec_flags::HAS_EXTRA != 0 {
+            &table.extras[rec.extra_off as usize..]
+        } else {
+            &[]
+        };
+
+        let cipher_key = custom_key.or(self.cipher_key.as_ref());
+        crate::pipeline::verify(stored, rec.flags, extra, cipher_key)
     }
 }
