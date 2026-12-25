@@ -3,9 +3,14 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use binforge_format::{Encode, Head, RecordEntry, Widths, head_flags, min_width};
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit},
+};
+use binforge_format::{Bytes, Encode, Head, RecordEntry, Widths, head_flags, min_width};
 
-use crate::{BResult, EntryOptions};
+use crate::errors::{BResult, Error};
+use crate::options::EntryOptions;
 
 pub struct Pending {
     pub val_type: u8,
@@ -96,7 +101,7 @@ impl Writer {
             Some(
                 opts.custom_key
                     .or(self.cipher_key)
-                    .ok_or_else(|| crate::Error::MissingKey(key.clone()))?,
+                    .ok_or_else(|| Error::MissingKey(key.clone()))?,
             )
         } else {
             None
@@ -133,6 +138,108 @@ impl Writer {
         Ok(())
     }
 
+    pub fn set_stream_bytes(
+        &mut self,
+        key: impl Into<String>,
+        raw: &[u8],
+        chunk_size: u32,
+        opts: EntryOptions,
+    ) -> BResult<()> {
+        let key = key.into();
+        let zstd_level = opts.compress_level;
+        let cipher_key = if opts.encrypt {
+            Some(
+                opts.custom_key
+                    .or(self.cipher_key)
+                    .ok_or_else(|| Error::MissingKey(key.clone()))?,
+            )
+        } else {
+            None
+        };
+
+        let (data, extra, flags) =
+            crate::stream::seal_stream(raw, chunk_size, zstd_level, cipher_key.as_ref())?;
+        let new_len = data.len() as u64;
+        let slot_size = opts.capacity.unwrap_or(new_len).max(new_len);
+
+        self.records.insert(
+            key,
+            Pending {
+                val_type: <Bytes as Encode>::TYPE_ID,
+                flags,
+                data,
+                extra,
+                capacity: opts.capacity,
+                offset: None,
+                slot_size,
+                data_dirty: true,
+            },
+        );
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_file(
+        &mut self,
+        key: impl Into<String>,
+        file_path: impl AsRef<Path>,
+        opts: EntryOptions,
+        chunk_size: Option<u32>,
+    ) -> BResult<()> {
+        let raw = std::fs::read(file_path)?;
+        if let Some(cs) = chunk_size {
+            self.set_stream_bytes(key, &raw, cs, opts)
+        } else {
+            self.set_with(key, &Bytes(raw), opts)
+        }
+    }
+
+    pub fn set_dir(
+        &mut self,
+        prefix: &str,
+        dir_path: impl AsRef<Path>,
+        opts: EntryOptions,
+        chunk_size: Option<u32>,
+    ) -> BResult<usize> {
+        let root = dir_path.as_ref();
+        let mut count = 0;
+
+        fn visit(
+            w: &mut Writer,
+            root: &Path,
+            dir: &Path,
+            prefix: &str,
+            opts: &EntryOptions,
+            chunk_size: Option<u32>,
+            count: &mut usize,
+        ) -> BResult<()> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(w, root, &path, prefix, opts, chunk_size, count)?;
+                } else if path.is_file() {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let key = if prefix.is_empty() {
+                        rel
+                    } else {
+                        format!("{}/{rel}", prefix.trim_end_matches('/'))
+                    };
+                    w.set_file(key, &path, opts.clone(), chunk_size)?;
+                    *count += 1;
+                }
+            }
+            Ok(())
+        }
+
+        visit(self, root, root, prefix, &opts, chunk_size, &mut count)?;
+        Ok(count)
+    }
+
     pub fn remove(&mut self, key: &str) -> bool {
         let removed = self.records.remove(key).is_some();
         if removed {
@@ -146,35 +253,109 @@ impl Writer {
             return Ok(());
         }
 
+        let append_start = self.heap_end;
+        let mut append_buf: Vec<u8> = Vec::new();
+
         for pending in self.records.values_mut() {
             if !pending.data_dirty {
                 continue;
             }
 
-            let target_off = match pending.offset {
-                Some(off) => off,
+            let pad = pending.slot_size.saturating_sub(pending.data.len() as u64) as usize;
+
+            match pending.offset {
+                Some(off) => {
+                    self.file.seek(SeekFrom::Start(off))?;
+                    self.file.write_all(&pending.data)?;
+                    if pad > 0 {
+                        self.file.write_all(&vec![0u8; pad])?;
+                    }
+                }
                 None => {
                     let off = self.heap_end;
                     self.heap_end += pending.slot_size;
                     pending.offset = Some(off);
-                    off
+
+                    append_buf.extend_from_slice(&pending.data);
+                    if pad > 0 {
+                        append_buf.resize(append_buf.len() + pad, 0);
+                    }
                 }
-            };
-
-            self.file.seek(SeekFrom::Start(target_off))?;
-            self.file.write_all(&pending.data)?;
-
-            let pad = pending.slot_size.saturating_sub(pending.data.len() as u64);
-            if pad > 0 {
-                let zeros = vec![0u8; pad as usize];
-                self.file.write_all(&zeros)?;
             }
 
             pending.data_dirty = false;
         }
 
+        if !append_buf.is_empty() {
+            self.file.seek(SeekFrom::Start(append_start))?;
+            self.file.write_all(&append_buf)?;
+        }
+
         self.write_head_and_table()?;
         self.dirty = false;
+        Ok(())
+    }
+
+    pub fn seal(mut self, compress_level: Option<i32>, encrypt: bool) -> BResult<()> {
+        let mut flags =
+            self.head.flags & !(head_flags::GLOBAL_COMPRESS | head_flags::GLOBAL_ENCRYPT);
+        let mut global_nonce = None;
+
+        if compress_level.is_some() {
+            flags |= head_flags::GLOBAL_COMPRESS;
+        }
+
+        let cipher_key = if encrypt {
+            let key = self
+                .cipher_key
+                .ok_or_else(|| Error::MissingKey("global".to_string()))?;
+            flags |= head_flags::GLOBAL_ENCRYPT;
+            global_nonce = Some(rand::random::<[u8; 12]>());
+            Some(key)
+        } else {
+            None
+        };
+
+        let mut payload = Vec::new();
+        let mut offsets = Vec::with_capacity(self.records.len());
+
+        for pending in self.records.values() {
+            offsets.push(payload.len() as u64);
+            payload.extend_from_slice(&pending.data);
+        }
+
+        let table_offset = payload.len() as u64;
+        let (table_bytes, _) = self.build_head_and_table(&offsets, table_offset);
+        payload.extend_from_slice(&table_bytes);
+
+        let mut final_body = if let Some(level) = compress_level {
+            zstd::encode_all(payload.as_slice(), level)
+                .map_err(|e| Error::Compression(e.to_string()))?
+        } else {
+            payload
+        };
+
+        if let (Some(key), Some(nonce_bytes)) = (cipher_key, global_nonce) {
+            let cipher = Aes256Gcm::new((&key).into());
+            let nonce = Nonce::from(nonce_bytes);
+            final_body = cipher
+                .encrypt(&nonce, final_body.as_ref())
+                .map_err(|_| Error::Crypto("global encryption failed".to_string()))?;
+        }
+
+        self.head.flags = flags;
+        self.head.global_nonce = global_nonce;
+
+        let mut head_bytes = Vec::with_capacity(self.head.disk_size());
+        self.head.encode(&mut head_bytes);
+
+        self.file.rewind()?;
+        self.file.write_all(&head_bytes)?;
+        self.file.write_all(&final_body)?;
+        self.file
+            .set_len((head_bytes.len() + final_body.len()) as u64)?;
+        self.file.sync_all()?;
+
         Ok(())
     }
 

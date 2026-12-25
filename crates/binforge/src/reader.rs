@@ -1,13 +1,31 @@
 use std::fs::File;
 use std::path::Path;
 
-use binforge_format::{Decode, Head, TableView};
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit},
+};
+use binforge_format::{Decode, Head, TableView, head_flags};
 use memmap2::Mmap;
 
-use crate::BResult;
+use crate::errors::{BResult, Error};
+
+enum Backing {
+    Mmap(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl Backing {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Backing::Mmap(m) => &m[..],
+            Backing::Owned(v) => v.as_slice(),
+        }
+    }
+}
 
 pub struct Reader {
-    map: Mmap,
+    backing: Backing,
     pub head: Head,
     pub cipher_key: Option<[u8; 32]>,
 }
@@ -19,7 +37,6 @@ impl Reader {
         expect_tag: Option<[u8; 4]>,
     ) -> BResult<Self> {
         let file = File::open(path)?;
-
         let map = unsafe { Mmap::map(&file)? };
 
         let mut cursor = &map[..];
@@ -28,21 +45,49 @@ impl Reader {
         if let Some(expected) = expect_tag
             && head.custom_magic != Some(expected)
         {
-            return Err(crate::Error::TagMismatch);
+            return Err(Error::InvalidMagic);
         }
 
+        let is_global_enc = head.flags & head_flags::GLOBAL_ENCRYPT != 0;
+        let is_global_cmp = head.flags & head_flags::GLOBAL_COMPRESS != 0;
+
+        let backing = if is_global_enc || is_global_cmp {
+            let mut body = cursor.to_vec();
+
+            if is_global_enc {
+                let key = cipher_key.ok_or_else(|| Error::MissingKey("global".to_string()))?;
+                let nonce_bytes = head
+                    .global_nonce
+                    .ok_or_else(|| Error::Crypto("missing global nonce".to_string()))?;
+                let cipher = Aes256Gcm::new((&key).into());
+                let nonce = Nonce::from(nonce_bytes);
+                body = cipher
+                    .decrypt(&nonce, body.as_ref())
+                    .map_err(|_| Error::Crypto("global decryption failed".to_string()))?;
+            }
+
+            if is_global_cmp {
+                body = zstd::decode_all(body.as_slice())
+                    .map_err(|e| Error::Compression(e.to_string()))?;
+            }
+
+            Backing::Owned(body)
+        } else {
+            Backing::Mmap(map)
+        };
+
         Ok(Self {
-            map,
+            backing,
             head,
             cipher_key,
         })
     }
 
     pub fn table(&self) -> BResult<TableView<'_>> {
+        let bytes = self.backing.as_slice();
         let start = self.head.table_offset as usize;
         let end = start + self.head.table_size as usize;
-        let slice = &self.map[start..end];
-        Ok(TableView::parse(slice, self.head.widths)?)
+        Ok(TableView::parse(&bytes[start..end], self.head.widths)?)
     }
 
     pub fn get<T: Decode>(&self, key: &str) -> BResult<Option<T>> {
@@ -59,9 +104,10 @@ impl Reader {
             return Ok(None);
         };
 
+        let bytes = self.backing.as_slice();
         let start = rec.offset as usize;
         let end = start + rec.stored_size as usize;
-        let stored = &self.map[start..end];
+        let stored = &bytes[start..end];
 
         let extra = if rec.flags & binforge_format::rec_flags::HAS_EXTRA != 0 {
             &table.extras[rec.extra_off as usize..]
@@ -81,7 +127,8 @@ impl Reader {
             return Ok(false);
         };
 
-        let stored = &self.map[rec.offset as usize..][..rec.stored_size as usize];
+        let bytes = self.backing.as_slice();
+        let stored = &bytes[rec.offset as usize..][..rec.stored_size as usize];
         let extra = if rec.flags & binforge_format::rec_flags::HAS_EXTRA != 0 {
             &table.extras[rec.extra_off as usize..]
         } else {

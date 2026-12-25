@@ -1,4 +1,4 @@
-use binforge::{EntryOptions, Reader, Writer};
+use binforge::{Decode, Encode, EntryOptions, Reader, Writer};
 use binforge_format::Bytes;
 
 #[test]
@@ -8,7 +8,7 @@ fn test_full_pipeline_roundtrip() {
     let custom_key = [2u8; 32];
     let tag = *b"TEST";
 
-    let big_text = "BinForge v2! ".repeat(500); // хорошо сжимается zstd
+    let big_text = "BinForge v2! ".repeat(500);
 
     {
         let mut w = Writer::create(&path, Some(tag), Some(global_key)).unwrap();
@@ -30,7 +30,6 @@ fn test_full_pipeline_roundtrip() {
 
     let r = Reader::open(&path, Some(global_key), Some(tag)).unwrap();
 
-    // Обычное чтение
     assert_eq!(r.get::<u32>("plain").unwrap(), Some(42));
     assert_eq!(r.get::<String>("secret_zip").unwrap(), Some(big_text));
     assert_eq!(
@@ -42,8 +41,7 @@ fn test_full_pipeline_roundtrip() {
     );
     assert_eq!(r.get::<u32>("missing").unwrap(), None);
 
-    // Явная проверка хэшей
-    assert!(!r.verify("plain", None).unwrap()); // хэш не включали
+    assert!(!r.verify("plain", None).unwrap());
     assert!(r.verify("secret_zip", None).unwrap());
     assert!(r.verify("custom_enc", Some(&custom_key)).unwrap());
 
@@ -55,15 +53,12 @@ fn test_stream_chunk_roundtrip() {
     let key = [9u8; 32];
     let raw: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
 
-    // Режем на чанки по 250 байт -> получится 4 чанка.
     let (stored, extra, flags) =
         binforge::stream::seal_stream(&raw, 250, Some(3), Some(&key)).unwrap();
 
-    // Читаем только 2-й чанк (байты 500..750), не распаковывая остальные!
     let chunk2 = binforge::stream::open_chunk(&stored, flags, &extra, 2, Some(&key)).unwrap();
     assert_eq!(chunk2, &raw[500..750]);
 
-    // Читаем последний (3-й) чанк.
     let chunk3 = binforge::stream::open_chunk(&stored, flags, &extra, 3, Some(&key)).unwrap();
     assert_eq!(chunk3, &raw[750..1000]);
 }
@@ -74,7 +69,6 @@ fn test_incremental_commit_and_compact() {
 
     {
         let mut w = Writer::create(&path, None, None).unwrap();
-        // Резервируем слот на 64 байта.
         w.set_with("name", &"Bob".to_string(), EntryOptions::new().capacity(64))
             .unwrap();
         w.set("big", &vec![1u8; 1000]).unwrap();
@@ -82,18 +76,17 @@ fn test_incremental_commit_and_compact() {
 
         let size_after_create = std::fs::metadata(&path).unwrap().len();
 
-        // Обновляем "name" в пределах 64 байт -> файл НЕ должен вырасти.
         w.set("name", &"Alice".to_string()).unwrap();
         w.commit().unwrap();
         let size_after_inplace = std::fs::metadata(&path).unwrap().len();
         assert_eq!(size_after_inplace, size_after_create);
 
-        // Удаляем "big" -> пока остаётся дыра, потом compact() сжимает файл.
         assert!(w.remove("big"));
         w.compact().unwrap();
         let size_after_compact = std::fs::metadata(&path).unwrap().len();
         assert!(size_after_compact < size_after_create);
 
+        w.compact_with(true).unwrap();
         w.close().unwrap();
     }
 
@@ -103,8 +96,6 @@ fn test_incremental_commit_and_compact() {
 
     let _ = std::fs::remove_file(&path);
 }
-
-use binforge_derive::{Decode, Encode};
 
 #[derive(Debug, PartialEq, Encode, Decode)]
 struct Player {
@@ -130,6 +121,93 @@ fn test_derive_struct_roundtrip() {
 
     let r = Reader::open(&path, None, None).unwrap();
     assert_eq!(r.get::<Player>("player").unwrap(), Some(player));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_file_and_dir_roundtrip() {
+    let tmp = std::env::temp_dir();
+    let db_path = tmp.join("binforge_v2_files_test.bfrg");
+    let src_dir = tmp.join("binforge_v2_src_dir");
+    let sub_dir = src_dir.join("nested");
+
+    let _ = std::fs::remove_dir_all(&src_dir);
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    let f1 = src_dir.join("hello.txt");
+    let f2 = sub_dir.join("data.bin");
+    std::fs::write(&f1, b"hello from file").unwrap();
+    std::fs::write(&f2, vec![42u8; 2048]).unwrap();
+
+    let single_file = tmp.join("binforge_v2_single.bin");
+    let single_data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&single_file, &single_data).unwrap();
+
+    {
+        let mut w = Writer::create(&db_path, None, None).unwrap();
+        let count = w
+            .set_dir("assets", &src_dir, EntryOptions::new().compress(3), None)
+            .unwrap();
+        assert_eq!(count, 2);
+
+        w.set_file("single", &single_file, EntryOptions::new(), None)
+            .unwrap();
+        w.set_file(
+            "single_stream",
+            &single_file,
+            EntryOptions::new().compress(3),
+            Some(256),
+        )
+        .unwrap();
+        w.close().unwrap();
+    }
+
+    let r = Reader::open(&db_path, None, None).unwrap();
+    assert_eq!(
+        r.get::<Bytes>("assets/hello.txt").unwrap().unwrap().0,
+        b"hello from file"
+    );
+    assert_eq!(
+        r.get::<Bytes>("assets/nested/data.bin").unwrap().unwrap().0,
+        vec![42u8; 2048]
+    );
+    assert_eq!(r.get::<Bytes>("single").unwrap().unwrap().0, single_data);
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&single_file);
+    let _ = std::fs::remove_dir_all(&src_dir);
+}
+
+#[test]
+fn test_global_seal_roundtrip() {
+    let path = std::env::temp_dir().join("binforge_v2_global_seal_test.bfrg");
+    let key = [77u8; 32];
+    let tag = *b"SEAL";
+
+    {
+        let mut w = Writer::create(&path, Some(tag), Some(key)).unwrap();
+        for i in 0..500u32 {
+            w.set(
+                format!("player_{i}"),
+                &Player {
+                    name: format!("hero_{i:03}"),
+                    hp: 100 + i,
+                    is_alive: i % 2 == 0,
+                },
+            )
+            .unwrap();
+        }
+        w.seal(Some(3), true).unwrap();
+    }
+
+    assert!(Reader::open(&path, None, Some(tag)).is_err());
+
+    let r = Reader::open(&path, Some(key), Some(tag)).unwrap();
+    let p: Player = r.get("player_42").unwrap().unwrap();
+    assert_eq!(p.name, "hero_042");
+    assert_eq!(p.hp, 142);
+    assert!(p.is_alive);
 
     let _ = std::fs::remove_file(&path);
 }

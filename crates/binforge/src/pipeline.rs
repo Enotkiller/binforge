@@ -7,7 +7,8 @@ use aes_gcm::{
 use binforge_format::{rec_flags, take};
 use sha2::{Digest, Sha256};
 
-use crate::{BResult, EntryOptions, Error};
+use crate::errors::{BResult, Error};
+use crate::options::EntryOptions;
 
 pub struct Sealed {
     pub data: Vec<u8>,
@@ -22,7 +23,7 @@ pub fn seal(raw: &[u8], opts: &EntryOptions, cipher_key: Option<&[u8; 32]>) -> B
 
     if opts.hash {
         let digest = Sha256::digest(data.as_ref());
-        extra.extend_from_slice(&digest); // 32 байта
+        extra.extend_from_slice(&digest);
         flags |= rec_flags::HASHED;
     }
 
@@ -43,9 +44,9 @@ pub fn seal(raw: &[u8], opts: &EntryOptions, cipher_key: Option<&[u8; 32]>) -> B
 
         let encrypted = cipher
             .encrypt(&nonce, data.as_ref())
-            .map_err(|_| Error::Crypto)?;
+            .map_err(|_| Error::Crypto("encryption failed".to_string()))?;
 
-        extra.extend_from_slice(&nonce_bytes); // 12 байт
+        extra.extend_from_slice(&nonce_bytes);
         data = Cow::Owned(encrypted);
         flags |= rec_flags::ENCRYPTED;
     }
@@ -91,7 +92,7 @@ pub fn open<'a>(
         let cipher = Aes256Gcm::new(key.into());
         let decrypted = cipher
             .decrypt(&Nonce::from(n), data.as_ref())
-            .map_err(|_| Error::Crypto)?;
+            .map_err(|_| Error::Crypto("decryption failed".to_string()))?;
         data = Cow::Owned(decrypted);
     }
 
