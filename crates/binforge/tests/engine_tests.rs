@@ -267,3 +267,60 @@ fn test_stream_iter_get_file_and_extract_dir() {
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn test_set_many_and_dir_with_options() {
+    use std::collections::HashMap;
+
+    let tmp = std::env::temp_dir();
+    let db_path = tmp.join("binforge_v2_batch_test.bfrg");
+    let src_dir = tmp.join("binforge_v2_batch_src");
+    let _ = std::fs::remove_dir_all(&src_dir);
+    std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+
+    let a_data = b"alpha plain".to_vec();
+    let b_data = b"beta compressed ".repeat(50);
+    std::fs::write(src_dir.join("a.txt"), &a_data).unwrap();
+    std::fs::write(src_dir.join("nested/b.bin"), &b_data).unwrap();
+
+    {
+        let mut w = Writer::create(&db_path, None, None).unwrap();
+
+        let items = HashMap::from([
+            ("k1".to_string(), "value_1".to_string()),
+            ("k2".to_string(), "value_2".to_string()),
+        ]);
+        let opts = HashMap::from([("k1".to_string(), EntryOptions::new().capacity(64).hash())]);
+        w.set_many(items, &opts, &EntryOptions::new()).unwrap();
+
+        let file_opts = HashMap::from([(
+            "nested/b.bin".to_string(),
+            EntryOptions::new().compress(3).hash(),
+        )]);
+        let count = w
+            .set_dir_with_options("assets", &src_dir, &file_opts, &EntryOptions::new(), None)
+            .unwrap();
+        assert_eq!(count, 2);
+
+        w.commit().unwrap();
+        w.set("k1", &"updated_1".to_string()).unwrap();
+        w.close().unwrap();
+    }
+
+    let r = Reader::open(&db_path, None, None).unwrap();
+    assert_eq!(
+        r.get::<String>("k1").unwrap(),
+        Some("updated_1".to_string())
+    );
+    assert_eq!(r.get::<String>("k2").unwrap(), Some("value_2".to_string()));
+    assert_eq!(r.get::<Bytes>("assets/a.txt").unwrap().unwrap().0, a_data);
+    assert_eq!(
+        r.get::<Bytes>("assets/nested/b.bin").unwrap().unwrap().0,
+        b_data
+    );
+    assert!(!r.verify("assets/a.txt", None).unwrap());
+    assert!(r.verify("assets/nested/b.bin", None).unwrap());
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_dir_all(&src_dir);
+}

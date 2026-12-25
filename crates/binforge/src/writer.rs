@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -138,6 +138,19 @@ impl Writer {
         Ok(())
     }
 
+    pub fn set_many<T: Encode>(
+        &mut self,
+        items: HashMap<String, T>,
+        options: &HashMap<String, EntryOptions>,
+        default_opts: &EntryOptions,
+    ) -> BResult<()> {
+        for (key, value) in items {
+            let opts = options.get(&key).unwrap_or(default_opts).clone();
+            self.set_with(key, &value, opts)?;
+        }
+        Ok(())
+    }
+
     pub fn set_stream_bytes(
         &mut self,
         key: impl Into<String>,
@@ -201,42 +214,73 @@ impl Writer {
         opts: EntryOptions,
         chunk_size: Option<u32>,
     ) -> BResult<usize> {
-        let root = dir_path.as_ref();
-        let mut count = 0;
+        let empty = HashMap::new();
+        self.set_dir_with_options(prefix, dir_path, &empty, &opts, chunk_size)
+    }
 
-        fn visit(
-            w: &mut Writer,
-            root: &Path,
-            dir: &Path,
-            prefix: &str,
-            opts: &EntryOptions,
+    pub fn set_dir_with_options(
+        &mut self,
+        prefix: &str,
+        dir_path: impl AsRef<Path>,
+        file_options: &HashMap<String, EntryOptions>,
+        default_opts: &EntryOptions,
+        chunk_size: Option<u32>,
+    ) -> BResult<usize> {
+        struct DirCtx<'a> {
+            root: &'a Path,
+            prefix: &'a str,
+            file_options: &'a HashMap<String, EntryOptions>,
+            default_opts: &'a EntryOptions,
             chunk_size: Option<u32>,
-            count: &mut usize,
-        ) -> BResult<()> {
+        }
+
+        fn visit(w: &mut Writer, dir: &Path, ctx: &DirCtx<'_>, count: &mut usize) -> BResult<()> {
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
                 let path = entry.path();
                 if path.is_dir() {
-                    visit(w, root, &path, prefix, opts, chunk_size, count)?;
+                    visit(w, &path, ctx, count)?;
                 } else if path.is_file() {
                     let rel = path
-                        .strip_prefix(root)
+                        .strip_prefix(ctx.root)
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    let key = if prefix.is_empty() {
-                        rel
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+
+                    let key = if ctx.prefix.is_empty() {
+                        rel.clone()
                     } else {
-                        format!("{}/{rel}", prefix.trim_end_matches('/'))
+                        format!("{}/{rel}", ctx.prefix.trim_end_matches('/'))
                     };
-                    w.set_file(key, &path, opts.clone(), chunk_size)?;
+
+                    let opts = ctx
+                        .file_options
+                        .get(&rel)
+                        .or_else(|| ctx.file_options.get(&fname))
+                        .unwrap_or(ctx.default_opts)
+                        .clone();
+
+                    w.set_file(key, &path, opts, ctx.chunk_size)?;
                     *count += 1;
                 }
             }
             Ok(())
         }
 
-        visit(self, root, root, prefix, &opts, chunk_size, &mut count)?;
+        let root = dir_path.as_ref();
+        let ctx = DirCtx {
+            root,
+            prefix,
+            file_options,
+            default_opts,
+            chunk_size,
+        };
+        let mut count = 0;
+        visit(self, root, &ctx, &mut count)?;
         Ok(count)
     }
 
