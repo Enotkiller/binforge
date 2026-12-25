@@ -5,7 +5,15 @@ build-backend = "maturin"
 [project]
 name = "binforge"
 version = "1.1.0"
+description = "Fast, compact binary archive & key-value format for Python and Rust"
+readme = "../../README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
+
+[project.urls]
+Homepage = "https://github.com/Enotkiller/binforge"
+Repository = "https://github.com/Enotkiller/binforge"
+Issues = "https://github.com/Enotkiller/binforge/issues"
 
 [tool.maturin]
 python-source = "python"

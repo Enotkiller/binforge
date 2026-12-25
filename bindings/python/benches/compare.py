@@ -67,7 +67,7 @@ def bench(name: str, fn, iterations: int = 5) -> float:
         fn()
         times.append((time.perf_counter() - t0) * 1000.0)
     avg_ms = sum(times) / len(times)
-    print(f"  {name:<26} {avg_ms:8.3f} ms")
+    print(f"  {name:<30} {avg_ms:8.3f} ms")
     return avg_ms
 
 
@@ -137,7 +137,7 @@ def main() -> None:
             ("pickle", pickle_path),
         ]:
             kb = os.path.getsize(path) / 1024.0
-            print(f"  {label:<26} {kb:8.1f} KB")
+            print(f"  {label:<30} {kb:8.1f} KB")
 
         print(f"\n=== 2. Point updates ({num_edits} edits) ===")
 
@@ -154,6 +154,37 @@ def main() -> None:
                         players_online=world.players_online,
                     )
                     a.set_bytes("world_state", encode_dataclass(updated))
+                    a.commit()
+
+        def edits_bf_flat_zstd():
+            for tick in range(1, num_edits + 1):
+                r = Reader(bf_flat_zstd)
+                items = {k: r.get_bytes(k) for k, _ in players_flat}
+                updated = WorldState(
+                    tick=tick,
+                    weather="rain",
+                    players_online=world.players_online,
+                )
+                items["world_state"] = encode_dataclass(updated)
+                with Archive(bf_flat_zstd) as a:
+                    for k, raw in items.items():
+                        assert raw is not None
+                        a.set_bytes(k, raw)
+                    a.seal(compress=3)
+
+        def edits_bf_ver():
+            with Archive(bf_ver) as a:
+                for k, raw in players_ver:
+                    a.set_bytes(k, raw)
+                a.set_bytes("world_state", world_ver, capacity=128)
+                a.commit()
+                for tick in range(1, num_edits + 1):
+                    updated = WorldState(
+                        tick=tick,
+                        weather="rain",
+                        players_online=world.players_online,
+                    )
+                    a.set_bytes("world_state", encode_versioned(updated))
                     a.commit()
 
         def edits_json():
@@ -173,16 +204,25 @@ def main() -> None:
                     pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
 
         bench("binforge_flat_inplace", edits_bf_flat, iterations=3)
+        bench("binforge_flat_zstd3_rewrite", edits_bf_flat_zstd, iterations=1)
+        bench("binforge_ver_inplace", edits_bf_ver, iterations=3)
         bench("json", edits_json, iterations=1)
         bench("pickle", edits_pickle, iterations=1)
 
         print(f"\n=== 3. Point reads + decode ({num_edits} reads) ===")
         r_flat = Reader(bf_flat)
+        r_flat_zstd = Reader(bf_flat_zstd)
         r_ver = Reader(bf_ver)
 
         def reads_bf_flat():
             for _ in range(num_edits):
                 raw = r_flat.get_bytes(sample_key)
+                assert raw is not None
+                _ = decode_dataclass(Player, raw)
+
+        def reads_bf_flat_zstd():
+            for _ in range(num_edits):
+                raw = r_flat_zstd.get_bytes(sample_key)
                 assert raw is not None
                 _ = decode_dataclass(Player, raw)
 
@@ -205,6 +245,7 @@ def main() -> None:
                 _ = data["players"].get(sample_key)
 
         bench("binforge_flat_decode", reads_bf_flat)
+        bench("binforge_flat_zstd3_decode", reads_bf_flat_zstd)
         bench("binforge_ver_decode", reads_bf_ver)
         bench("json", reads_json, iterations=1)
         bench("pickle", reads_pickle, iterations=1)
