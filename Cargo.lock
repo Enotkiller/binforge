@@ -164,6 +164,7 @@ name = "binforge-cli"
 version = "1.1.0"
 dependencies = [
  "binforge",
+ "binforge-format",
  "clap",
 ]
 
