@@ -8,6 +8,8 @@ pub use options::EntryOptions;
 pub use reader::Reader;
 pub use writer::Writer;
 
+pub use binforge_derive::{Decode, Encode};
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

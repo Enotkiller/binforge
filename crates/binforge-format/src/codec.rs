@@ -57,10 +57,25 @@ impl Decode for String {
     }
 }
 
+impl Encode for bool {
+    const TYPE_ID: u8 = 15;
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(if *self { 1 } else { 0 });
+    }
+}
+
+impl Decode for bool {
+    fn decode(input: &mut &[u8]) -> BFResult<Self> {
+        let b = take(input, 1)?[0];
+        Ok(b != 0)
+    }
+}
+
 pub struct Bytes(pub Vec<u8>);
 
 impl Encode for Bytes {
-    const TYPE_ID: u8 = 15;
+    const TYPE_ID: u8 = 16;
 
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.0.len() as u64).to_le_bytes());
@@ -76,7 +91,7 @@ impl Decode for Bytes {
 }
 
 impl<T: Encode> Encode for Vec<T> {
-    const TYPE_ID: u8 = 16;
+    const TYPE_ID: u8 = 17;
 
     fn encode(&self, out: &mut Vec<u8>) {
         out.push(T::TYPE_ID);

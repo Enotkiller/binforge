@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 binforge-format.workspace = true
+binforge-derive.workspace = true
 thiserror.workspace = true
 memmap2.workspace = true
 zstd.workspace = true

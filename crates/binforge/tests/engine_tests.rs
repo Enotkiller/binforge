@@ -103,3 +103,33 @@ fn test_incremental_commit_and_compact() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+use binforge_derive::{Decode, Encode};
+
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Player {
+    name: String,
+    hp: u32,
+    is_alive: bool,
+}
+
+#[test]
+fn test_derive_struct_roundtrip() {
+    let path = std::env::temp_dir().join("binforge_v2_derive_test.bfrg");
+    let player = Player {
+        name: "Enot".to_string(),
+        hp: 100,
+        is_alive: true,
+    };
+
+    {
+        let mut w = Writer::create(&path, None, None).unwrap();
+        w.set("player", &player).unwrap();
+        w.close().unwrap();
+    }
+
+    let r = Reader::open(&path, None, None).unwrap();
+    assert_eq!(r.get::<Player>("player").unwrap(), Some(player));
+
+    let _ = std::fs::remove_file(&path);
+}

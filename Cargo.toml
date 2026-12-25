@@ -1,7 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["bindings/python", "cli","crates/binforge", "crates/binforge-derive",
+members = [
+    "crates/binforge",
+    "crates/binforge-derive",
     "crates/binforge-format",
+    "bindings/python",
+    "cli",
 ]
 
 [workspace.package]
