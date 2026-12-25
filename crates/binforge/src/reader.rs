@@ -1,11 +1,12 @@
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
 };
-use binforge_format::{Decode, Head, TableView, head_flags};
+use binforge_format::{Bytes, Decode, Head, TableView, head_flags, rec_flags};
 use memmap2::Mmap;
 
 use crate::errors::{BResult, Error};
@@ -21,6 +22,34 @@ impl Backing {
             Backing::Mmap(m) => &m[..],
             Backing::Owned(v) => v.as_slice(),
         }
+    }
+}
+
+pub struct ChunkIter<'a> {
+    stored: &'a [u8],
+    flags: u8,
+    extra: &'a [u8],
+    key: Option<[u8; 32]>,
+    index: usize,
+    total_chunks: usize,
+}
+
+impl<'a> Iterator for ChunkIter<'a> {
+    type Item = BResult<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.total_chunks {
+            return None;
+        }
+        let idx = self.index;
+        self.index += 1;
+        Some(crate::stream::open_chunk(
+            self.stored,
+            self.flags,
+            self.extra,
+            idx,
+            self.key.as_ref(),
+        ))
     }
 }
 
@@ -109,7 +138,7 @@ impl Reader {
         let end = start + rec.stored_size as usize;
         let stored = &bytes[start..end];
 
-        let extra = if rec.flags & binforge_format::rec_flags::HAS_EXTRA != 0 {
+        let extra = if rec.flags & rec_flags::HAS_EXTRA != 0 {
             &table.extras[rec.extra_off as usize..]
         } else {
             &[]
@@ -121,6 +150,121 @@ impl Reader {
         Ok(Some(T::decode(&mut cursor)?))
     }
 
+    pub fn stream_chunks(
+        &self,
+        key: &str,
+        custom_key: Option<&[u8; 32]>,
+    ) -> BResult<ChunkIter<'_>> {
+        let table = self.table()?;
+        let rec = table
+            .find(key.as_bytes())?
+            .ok_or_else(|| Error::NotFound(key.to_string()))?;
+
+        let bytes = self.backing.as_slice();
+        let start = rec.offset as usize;
+        let end = start + rec.stored_size as usize;
+        let stored = &bytes[start..end];
+        let extra = &table.extras[rec.extra_off as usize..];
+
+        let total_chunks = if extra.len() >= 8 {
+            u32::from_le_bytes(extra[4..8].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+
+        let key_owned = custom_key.copied().or(self.cipher_key);
+
+        Ok(ChunkIter {
+            stored,
+            flags: rec.flags,
+            extra,
+            key: key_owned,
+            index: 0,
+            total_chunks,
+        })
+    }
+
+    pub fn get_file(
+        &self,
+        key: &str,
+        output_path: impl AsRef<Path>,
+        custom_key: Option<&[u8; 32]>,
+    ) -> BResult<bool> {
+        let table = self.table()?;
+        let Some(rec) = table.find(key.as_bytes())? else {
+            return Ok(false);
+        };
+
+        let out_path = output_path.as_ref();
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        if rec.flags & rec_flags::STREAM != 0 {
+            let mut file = File::create(out_path)?;
+            for chunk in self.stream_chunks(key, custom_key)? {
+                let data = chunk?;
+                file.write_all(&data)?;
+            }
+            return Ok(true);
+        }
+
+        let bytes = self.backing.as_slice();
+        let start = rec.offset as usize;
+        let end = start + rec.stored_size as usize;
+        let stored = &bytes[start..end];
+
+        let extra = if rec.flags & rec_flags::HAS_EXTRA != 0 {
+            &table.extras[rec.extra_off as usize..]
+        } else {
+            &[]
+        };
+
+        let cipher_key = custom_key.or(self.cipher_key.as_ref());
+        let opened = crate::pipeline::open(stored, rec.flags, extra, cipher_key)?;
+        let mut cursor = opened.as_ref();
+        let raw = Bytes::decode(&mut cursor)?;
+        std::fs::write(out_path, &raw.0)?;
+        Ok(true)
+    }
+
+    pub fn extract_dir(
+        &self,
+        prefix: &str,
+        output_dir: impl AsRef<Path>,
+        custom_key: Option<&[u8; 32]>,
+    ) -> BResult<usize> {
+        let table = self.table()?;
+        let out_root = output_dir.as_ref();
+        let norm_prefix = prefix.trim_end_matches('/');
+        let mut count = 0usize;
+
+        for i in 0..table.count {
+            let rec = table.entry(i)?;
+            let key = std::str::from_utf8(table.key_of(&rec)?)
+                .map_err(binforge_format::FormatError::Utf8)?;
+
+            let rel = if norm_prefix.is_empty() {
+                key
+            } else if let Some(rest) = key
+                .strip_prefix(norm_prefix)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                rest
+            } else {
+                continue;
+            };
+
+            let target = out_root.join(rel);
+            self.get_file(key, &target, custom_key)?;
+            count += 1;
+        }
+
+        Ok(count)
+    }
+
     pub fn verify(&self, key: &str, custom_key: Option<&[u8; 32]>) -> BResult<bool> {
         let table = self.table()?;
         let Some(rec) = table.find(key.as_bytes())? else {
@@ -129,7 +273,7 @@ impl Reader {
 
         let bytes = self.backing.as_slice();
         let stored = &bytes[rec.offset as usize..][..rec.stored_size as usize];
-        let extra = if rec.flags & binforge_format::rec_flags::HAS_EXTRA != 0 {
+        let extra = if rec.flags & rec_flags::HAS_EXTRA != 0 {
             &table.extras[rec.extra_off as usize..]
         } else {
             &[]

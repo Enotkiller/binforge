@@ -27,7 +27,7 @@ pub fn seal_stream(
         raw.chunks(cs).collect()
     };
 
-    let mut flags = 0u8;
+    let mut flags = rec_flags::STREAM;
     if zstd_level.is_some() {
         flags |= rec_flags::COMPRESSED;
     }

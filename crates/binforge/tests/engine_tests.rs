@@ -211,3 +211,59 @@ fn test_global_seal_roundtrip() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn test_stream_iter_get_file_and_extract_dir() {
+    let tmp = std::env::temp_dir();
+    let db_path = tmp.join("binforge_v2_extract_test.bfrg");
+    let src_dir = tmp.join("binforge_v2_ext_src");
+    let out_dir = tmp.join("binforge_v2_ext_out");
+    let out_stream = tmp.join("binforge_v2_stream_out.bin");
+
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+
+    let hello = b"hello extract_dir".to_vec();
+    let nested: Vec<u8> = (0..1500).map(|i| (i % 253) as u8).collect();
+    std::fs::write(src_dir.join("hello.txt"), &hello).unwrap();
+    std::fs::write(src_dir.join("sub/data.bin"), &nested).unwrap();
+
+    let stream_raw: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    let key = [55u8; 32];
+
+    {
+        let mut w = Writer::create(&db_path, None, Some(key)).unwrap();
+        w.set_dir("assets", &src_dir, EntryOptions::new().compress(3), None)
+            .unwrap();
+        w.set_stream_bytes(
+            "blob",
+            &stream_raw,
+            256,
+            EntryOptions::new().compress(3).encrypt(),
+        )
+        .unwrap();
+        w.close().unwrap();
+    }
+
+    let r = Reader::open(&db_path, Some(key), None).unwrap();
+
+    let mut reassembled = Vec::new();
+    for chunk in r.stream_chunks("blob", None).unwrap() {
+        reassembled.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(reassembled, stream_raw);
+
+    assert!(r.get_file("blob", &out_stream, None).unwrap());
+    assert_eq!(std::fs::read(&out_stream).unwrap(), stream_raw);
+
+    let extracted = r.extract_dir("assets", &out_dir, None).unwrap();
+    assert_eq!(extracted, 2);
+    assert_eq!(std::fs::read(out_dir.join("hello.txt")).unwrap(), hello);
+    assert_eq!(std::fs::read(out_dir.join("sub/data.bin")).unwrap(), nested);
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&out_stream);
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
