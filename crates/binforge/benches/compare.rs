@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hint::black_box;
 
 use binforge::{Decode, Encode, EntryOptions, Reader, Writer};
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{criterion_group, criterion_main, Criterion};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode, Serialize, Deserialize)]
@@ -97,7 +97,7 @@ fn bench_formats(c: &mut Criterion) {
             w.set_with(
                 "world_state",
                 black_box(&world),
-                EntryOptions::new().capacity(256),
+                EntryOptions::new().compress(3).capacity(256),
             )
             .unwrap();
             w.close().unwrap();
@@ -148,7 +148,7 @@ fn bench_formats(c: &mut Criterion) {
 
     let mut edit_group = c.benchmark_group("2_point_updates_100");
 
-    edit_group.bench_function("binforge_inplace", |b| {
+    edit_group.bench_function("binforge_plain_inplace", |b| {
         let mut w = Writer::create(&bf_path, None, None).unwrap();
         for (k, p) in &players {
             w.set(k.as_str(), p).unwrap();
@@ -166,6 +166,59 @@ fn bench_formats(c: &mut Criterion) {
                 };
                 w.set("world_state", black_box(&updated)).unwrap();
                 w.commit().unwrap();
+            }
+        });
+    });
+
+    edit_group.bench_function("binforge_zstd3_inplace", |b| {
+        let mut w = Writer::create(&bf_zstd_path, None, None).unwrap();
+        for (k, p) in &players {
+            w.set_with(k.as_str(), p, EntryOptions::new().compress(3))
+                .unwrap();
+        }
+        w.set_with(
+            "world_state",
+            &world,
+            EntryOptions::new().compress(3).capacity(256),
+        )
+        .unwrap();
+        w.commit().unwrap();
+
+        b.iter(|| {
+            for tick in 1..=num_edits {
+                let updated = WorldState {
+                    tick: (tick % 255) as u8,
+                    weather: "rain".to_string(),
+                    players_online: world.players_online,
+                };
+                w.set_with(
+                    "world_state",
+                    black_box(&updated),
+                    EntryOptions::new().compress(3).capacity(256),
+                )
+                .unwrap();
+                w.commit().unwrap();
+            }
+        });
+    });
+
+    edit_group.bench_function("binforge_global_zstd3_rewrite", |b| {
+        b.iter(|| {
+            for tick in 1..=num_edits {
+                let r = Reader::open(&bf_global_path, None, None).unwrap();
+                let mut w = Writer::create(&bf_global_path, None, None).unwrap();
+                for (k, _) in &players {
+                    if let Some(p) = r.get::<Player>(k).unwrap() {
+                        w.set(k.as_str(), &p).unwrap();
+                    }
+                }
+                let updated = WorldState {
+                    tick: (tick % 255) as u8,
+                    weather: "rain".to_string(),
+                    players_online: world.players_online,
+                };
+                w.set("world_state", black_box(&updated)).unwrap();
+                w.seal(Some(3), false).unwrap();
             }
         });
     });
@@ -198,8 +251,26 @@ fn bench_formats(c: &mut Criterion) {
 
     let mut point_group = c.benchmark_group("3_point_reads_100");
 
-    point_group.bench_function("binforge_mmap", |b| {
+    point_group.bench_function("binforge_plain_mmap", |b| {
         let r = Reader::open(&bf_path, None, None).unwrap();
+        b.iter(|| {
+            for _ in 0..100 {
+                black_box(r.get::<Player>(&sample_key).unwrap());
+            }
+        });
+    });
+
+    point_group.bench_function("binforge_zstd3_mmap", |b| {
+        let r = Reader::open(&bf_zstd_path, None, None).unwrap();
+        b.iter(|| {
+            for _ in 0..100 {
+                black_box(r.get::<Player>(&sample_key).unwrap());
+            }
+        });
+    });
+
+    point_group.bench_function("binforge_global_zstd3", |b| {
+        let r = Reader::open(&bf_global_path, None, None).unwrap();
         b.iter(|| {
             for _ in 0..100 {
                 black_box(r.get::<Player>(&sample_key).unwrap());
