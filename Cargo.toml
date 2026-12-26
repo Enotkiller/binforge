@@ -9,15 +9,15 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Enotkiller/binforge"
 
 [workspace.dependencies]
-binforge-format = { path = "crates/binforge-format", version = "1.1.0" }
-binforge = { path = "crates/binforge", version = "1.1.0" }
-binforge-derive = { path = "crates/binforge-derive", version = "1.1.0" }
+binforge-format = { path = "crates/binforge-format", version = "1.1.2" }
+binforge = { path = "crates/binforge", version = "1.1.2" }
+binforge-derive = { path = "crates/binforge-derive", version = "1.1.2" }
 
 thiserror = "2.0.24"
 memmap2 = "0.9.12"
