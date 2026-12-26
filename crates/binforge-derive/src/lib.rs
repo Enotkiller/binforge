@@ -18,15 +18,15 @@ pub fn derive_encode(input: TokenStream) -> TokenStream {
     let encode_fields = fields.iter().map(|f| {
         let ident = &f.ident;
         quote! {
-            binforge_format::Encode::encode(&self.#ident, out);
+            ::binforge::binforge_format::Encode::encode(&self.#ident, out);
         }
     });
 
     let expanded = quote! {
-        impl binforge_format::Encode for #name {
+        impl ::binforge::binforge_format::Encode for #name {
             const TYPE_ID: u8 = 0xFE;
 
-            fn encode(&self, out: &mut Vec<u8>) {
+            fn encode(&self, out: &mut ::std::vec::Vec<u8>) {
                 #(#encode_fields)*
             }
         }
@@ -52,14 +52,16 @@ pub fn derive_decode(input: TokenStream) -> TokenStream {
         let ident = &f.ident;
         let ty = &f.ty;
         quote! {
-            #ident: <#ty as binforge_format::Decode>::decode(input)?,
+            #ident: <#ty as ::binforge::binforge_format::Decode>::decode(input)?,
         }
     });
 
     let expanded = quote! {
-        impl binforge_format::Decode for #name {
-            fn decode(input: &mut &[u8]) -> Result<Self, binforge_format::FormatError> {
-                Ok(Self {
+        impl ::binforge::binforge_format::Decode for #name {
+            fn decode(
+                input: &mut &[u8],
+            ) -> ::core::result::Result<Self, ::binforge::binforge_format::FormatError> {
+                ::core::result::Result::Ok(Self {
                     #(#decode_fields)*
                 })
             }

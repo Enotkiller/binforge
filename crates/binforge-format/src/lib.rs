@@ -27,6 +27,9 @@ pub enum FormatError {
 
     #[error("invalid field width: {0}")]
     InvalidWidth(u8),
+
+    #[error("invalid data: {0}")]
+    InvalidData(String),
 }
 
 pub type BFResult<T> = std::result::Result<T, FormatError>;

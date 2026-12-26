@@ -1,0 +1,4 @@
+publish = false
+shared-version = true
+tag-prefix = ""
+tag-name = "v{{version}}"

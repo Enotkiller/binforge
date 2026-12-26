@@ -1,6 +1,6 @@
 [package]
 name = "binforge-format"
-description = "Binary format specification (BFRG v2), headers, table view, and Encode/Decode traits for BinForge"
+description = "Binary format specification BFRG, headers, table view, and Encode/Decode traits for BinForge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

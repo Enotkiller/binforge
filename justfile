@@ -1,4 +1,5 @@
 py_dir := `uv run --directory bindings/python python -c "import sys; print(sys.base_prefix)"`
+venv_dir := justfile_directory() / "bindings/python/.venv"
 
 # Run clippy across the entire Rust workspace
 clippy:
@@ -17,7 +18,7 @@ bench: py-setup
 # Create Python venv (via uv) and build/install the binforge extension
 py-setup: gen-pyi
     uv sync --directory bindings/python
-    uvx --from "maturin>=1.8,<2.0" maturin develop --release --manifest-path bindings/python/Cargo.toml
+    VIRTUAL_ENV="{{venv_dir}}" uvx --from "maturin>=1.8,<2.0" maturin develop --release --manifest-path bindings/python/Cargo.toml
 
 # Generate .pyi stubs for Python bindings
 gen-pyi:
