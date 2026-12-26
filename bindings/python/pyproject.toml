@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "binforge"
-version = "1.1.1"
+dynamic = ["version"]
 description = "Fast, compact binary archive & key-value format for Python and Rust"
 readme = "../../README.md"
 license = { text = "MIT" }

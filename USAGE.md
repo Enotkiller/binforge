@@ -147,13 +147,40 @@ fn main() -> BResult<()> {
 
 ### 3. CLI
 
-| Command | Description |
-| :--- | :--- |
-| `binforge pack <out> <inputs...> [--compress N] [--global-seal] [--key HEX] [--tag TAG] [--stream SIZE]` | Pack files/directories |
-| `binforge info <file> [--key HEX] [--tag TAG]` | Show archive header & metadata |
-| `binforge list <file> [--key HEX] [--tag TAG]` | List entries, sizes, types & flags |
-| `binforge extract <file> <entry> <out> [--key HEX] [--tag TAG]` | Extract a single entry |
-| `binforge verify <file> <entry> [--key HEX] [--tag TAG]` | Verify SHA-256 hash |
+All subcommands have short aliases shown inline (just like `cargo --help`).
+
+| Command | Alias | Description |
+| :--- | :--- | :--- |
+| `binforge pack <out> <inputs...> [-c N] [-g] [-k HEX] [-t TAG]` | `p` | Pack files or directories into a new `.bfrg` archive |
+| `binforge info <file> [-k HEX] [-t TAG]` | `i` | Show archive header and metadata |
+| `binforge list <file> [-k HEX] [-t TAG]` | `l` | List archive entries, sizes, types, and flags |
+| `binforge extract <file> <entry> <out> [-k HEX] [-t TAG]` | `x` | Extract a single entry from an archive |
+| `binforge verify <file> <entry> [-k HEX] [-t TAG]` | `v` | Verify the SHA-256 hash of an entry |
+| `binforge export <file> <out> [-k HEX] [-t TAG]` | `ex` | Export a `.bfrg` archive to JSON, YAML, or TOML with metadata in `*.extra.json` |
+| `binforge import <input> <out> [-e FILE] [-k HEX]` | `im` | Build a `.bfrg` archive from JSON, YAML, or TOML using `*.extra.json` if present |
+
+#### Common Flags
+
+- `-c, --compress <N>` — Zstd compression level (`1-22`)
+- `-g, --global-seal` — Compress and/or encrypt the entire archive
+- `-k, --key <HEX>` — 32-byte AES-256-GCM encryption key in hex
+- `-t, --tag <TAG>` — 4-byte custom archive tag
+- `-e, --extra <FILE>` — Path to extra metadata JSON file (for `import`)
+
+#### Examples
+
+```bash
+# Pack directory with Zstd compression and a custom tag
+binforge p assets.bfrg ./my_assets -c 3 -t DEMO
+
+# List entries & verify an entry hash
+binforge l assets.bfrg -t DEMO
+binforge v assets.bfrg my_assets/config.json -t DEMO
+
+# Export archive to JSON and rebuild it back
+binforge ex assets.bfrg dump.json -t DEMO
+binforge im dump.json rebuilt.bfrg -e dump.extra.json
+```
 
 ---
 
@@ -290,10 +317,37 @@ fn main() -> BResult<()> {
 
 ### 3. CLI
 
-| Команда | Описание |
-| :--- | :--- |
-| `binforge pack <out> <inputs...> [--compress N] [--global-seal] [--key HEX] [--tag TAG] [--stream SIZE]` | Упаковать файлы/папки |
-| `binforge info <file> [--key HEX] [--tag TAG]` | Показать заголовок и метаданные архива |
-| `binforge list <file> [--key HEX] [--tag TAG]` | Список записей, размеров, типов и флагов |
-| `binforge extract <file> <entry> <out> [--key HEX] [--tag TAG]` | Извлечь одну запись |
-| `binforge verify <file> <entry> [--key HEX] [--tag TAG]` | Проверить SHA-256 хэш |
+У всех подкоманд есть короткие алиасы, которые отображаются прямо рядом с именем команды (как в `cargo --help`).
+
+| Команда | Алиас | Описание |
+| :--- | :--- | :--- |
+| `binforge pack <out> <inputs...> [-c N] [-g] [-k HEX] [-t TAG]` | `p` | Упаковать файлы или папки в новый `.bfrg` архив |
+| `binforge info <file> [-k HEX] [-t TAG]` | `i` | Показать заголовок и метаданные архива |
+| `binforge list <file> [-k HEX] [-t TAG]` | `l` | Список записей, размеров, типов и флагов |
+| `binforge extract <file> <entry> <out> [-k HEX] [-t TAG]` | `x` | Извлечь одну запись из архива |
+| `binforge verify <file> <entry> [-k HEX] [-t TAG]` | `v` | Проверить SHA-256 хэш записи |
+| `binforge export <file> <out> [-k HEX] [-t TAG]` | `ex` | Экспортировать `.bfrg` в JSON, YAML или TOML с метаданными в `*.extra.json` |
+| `binforge import <input> <out> [-e FILE] [-k HEX]` | `im` | Собрать `.bfrg` из JSON, YAML или TOML (подхватывает `*.extra.json`, если есть) |
+
+#### Основные флаги
+
+- `-c, --compress <N>` — уровень сжатия Zstd (`1-22`)
+- `-g, --global-seal` — сжать и/или зашифровать весь архив целиком
+- `-k, --key <HEX>` — 32-байтный ключ шифрования AES-256-GCM в hex
+- `-t, --tag <TAG>` — 4-байтный пользовательский тег архива
+- `-e, --extra <FILE>` — путь к JSON-файлу с дополнительными метаданными (для `import`)
+
+#### Примеры
+
+```bash
+# Упаковать папку со сжатием Zstd и пользовательским тегом
+binforge p assets.bfrg ./my_assets -c 3 -t DEMO
+
+# Посмотреть список записей и проверить SHA-256 хэш
+binforge l assets.bfrg -t DEMO
+binforge v assets.bfrg my_assets/config.json -t DEMO
+
+# Экспортировать архив в JSON и собрать обратно
+binforge ex assets.bfrg dump.json -t DEMO
+binforge im dump.json rebuilt.bfrg -e dump.extra.json
+```
