@@ -1,3 +1,10 @@
+"""BinForge — fast, compact binary archive & key-value format (`BFRG`).
+
+Provides memory-mapped reads, in-place updates via pre-allocated capacity,
+Zstd compression, AES-256-GCM encryption, SHA-256 verification, chunked
+streaming, and typed/versioned ``@dataclass`` schemas.
+"""
+
 from ._binforge import Archive, ChunkIter, EntryOptions, Reader
 from .schema import (
     decode_dataclass,

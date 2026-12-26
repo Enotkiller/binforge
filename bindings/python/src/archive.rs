@@ -31,6 +31,7 @@ fn build_opts(
     opts
 }
 
+/// Per-entry storage options for compression, encryption, hashing, and capacity.
 #[gen_stub_pyclass]
 #[pyclass(name = "EntryOptions", from_py_object)]
 #[derive(Clone, Default)]
@@ -50,6 +51,7 @@ pub struct PyEntryOptions {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyEntryOptions {
+    /// Create a new ``EntryOptions`` instance.
     #[new]
     #[pyo3(signature = (compress=None, encrypt=false, hash=false, capacity=None, custom_key=None))]
     fn new(
@@ -79,6 +81,16 @@ impl PyEntryOptions {
     }
 }
 
+/// Writer and mutator for `.bfrg` archives.
+///
+/// Supports context-manager usage (`with Archive(...) as a:`), in-place
+/// updates via `capacity`, directory packing, streaming, and global sealing.
+///
+/// # Example
+/// ```python
+/// with Archive("demo.bfrg", tag=b"DEMO") as a:
+///     a.set_bytes("greeting", b"hello!", compress=3, hash=True)
+/// ```
 #[gen_stub_pyclass]
 #[pyclass]
 pub struct Archive {
@@ -96,6 +108,7 @@ impl Archive {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Archive {
+    /// Create a new `.bfrg` archive file (truncates if it already exists).
     #[new]
     #[pyo3(signature = (path, tag=None, key=None))]
     fn new(path: String, tag: Option<Vec<u8>>, key: Option<Vec<u8>>) -> PyResult<Self> {
@@ -103,6 +116,15 @@ impl Archive {
         Ok(Self { inner: Some(w) })
     }
 
+    /// Store raw bytes under ``key``.
+    ///
+    /// Args:
+    ///     key: Entry key name.
+    ///     data: Raw payload bytes.
+    ///     compress: Optional Zstd compression level (1-22).
+    ///     encrypt: Encrypt entry with archive's ``key``.
+    ///     hash: Store SHA-256 hash of the original payload.
+    ///     capacity: Pre-allocated slot size in bytes for in-place updates.
     #[pyo3(signature = (key, data, compress=None, encrypt=false, hash=false, capacity=None))]
     fn set_bytes(
         &mut self,
@@ -119,6 +141,7 @@ impl Archive {
             .map_err(to_py_err)
     }
 
+    /// Write multiple key-value pairs in one call with optional per-key options.
     #[pyo3(signature = (items, options=None, default_options=None))]
     fn set_many(
         &mut self,
@@ -143,6 +166,7 @@ impl Archive {
             .map_err(to_py_err)
     }
 
+    /// Split raw bytes into fixed-size chunks and store as a streamable entry.
     #[pyo3(signature = (key, data, chunk_size=65536, compress=None, encrypt=false))]
     fn set_stream_bytes(
         &mut self,
@@ -158,6 +182,7 @@ impl Archive {
             .map_err(to_py_err)
     }
 
+    /// Read a file from disk and store it under ``key``.
     #[pyo3(signature = (key, file_path, compress=None, encrypt=false, hash=false, stream_chunk=None))]
     fn set_file(
         &mut self,
@@ -174,6 +199,9 @@ impl Archive {
             .map_err(to_py_err)
     }
 
+    /// Recursively pack all files from ``dir_path`` under ``prefix/``.
+    ///
+    /// Returns the number of files written.
     #[pyo3(signature = (prefix, dir_path, compress=None, encrypt=false, hash=false, stream_chunk=None))]
     fn set_dir(
         &mut self,
@@ -190,6 +218,9 @@ impl Archive {
             .map_err(to_py_err)
     }
 
+    /// Recursively pack a directory with optional per-file ``EntryOptions``.
+    ///
+    /// Returns the number of files written.
     #[pyo3(signature = (prefix, dir_path, file_options=None, default_options=None, stream_chunk=None))]
     fn set_dir_with_options(
         &mut self,
@@ -220,19 +251,23 @@ impl Archive {
             .map_err(to_py_err)
     }
 
+    /// Mark an entry for removal. Call ``compact()`` to reclaim disk space.
     fn remove(&mut self, key: String) -> PyResult<bool> {
         Ok(self.writer_mut()?.remove(&key))
     }
 
+    /// Flush all pending writes and update the archive header and table.
     fn commit(&mut self) -> PyResult<()> {
         self.writer_mut()?.commit().map_err(to_py_err)
     }
 
+    /// Reclaim unused space after removing or shrinking entries.
     #[pyo3(signature = (via_temp=false))]
     fn compact(&mut self, via_temp: bool) -> PyResult<()> {
         self.writer_mut()?.compact_with(via_temp).map_err(to_py_err)
     }
 
+    /// Compress and/or encrypt the entire archive body and close it.
     #[pyo3(signature = (compress=None, encrypt=false))]
     fn seal(&mut self, compress: Option<i32>, encrypt: bool) -> PyResult<()> {
         let w = self
@@ -242,6 +277,7 @@ impl Archive {
         w.seal(compress, encrypt).map_err(to_py_err)
     }
 
+    /// Commit pending changes and close the archive.
     fn close(&mut self) -> PyResult<()> {
         if let Some(w) = self.inner.take() {
             w.close().map_err(to_py_err)?;

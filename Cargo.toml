@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Enotkiller/binforge"
@@ -28,7 +28,7 @@ rand = "0.10.5"
 clap = { version = "4.6.10", features = ["derive"] }
 syn = { version = "3.0.10", features = ["full"] }
 quote = "1.0.47"
-proc-macro2 = "1.0.107"
+proc-macro2 = "1.0.109"
 pyo3 = { version = "0.30.1" }
 pyo3-stub-gen = "0.23.3"
 

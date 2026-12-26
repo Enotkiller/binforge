@@ -25,6 +25,7 @@ impl Backing {
     }
 }
 
+/// Iterator over decoded chunks of a streamed entry.
 pub struct ChunkIter<'a> {
     stored: &'a [u8],
     flags: u8,
@@ -53,6 +54,7 @@ impl<'a> Iterator for ChunkIter<'a> {
     }
 }
 
+#[doc = include_str!("../docs/reader.md")]
 pub struct Reader {
     backing: Backing,
     pub head: Head,
@@ -60,6 +62,18 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Opens a `.bfrg` archive for reading.
+    ///
+    /// - `cipher_key`: required if the archive is globally encrypted or contains encrypted entries.
+    /// - `expect_tag`: if `Some(tag)`, returns [`Error::InvalidMagic`] when the header tag does not match.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Reader;
+    ///
+    /// let r = Reader::open("demo.bfrg", None, Some(*b"DEMO"))?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn open(
         path: impl AsRef<Path>,
         cipher_key: Option<[u8; 32]>,
@@ -112,6 +126,21 @@ impl Reader {
         })
     }
 
+    /// Parses and returns a zero-copy view of the archive's record table.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Reader;
+    ///
+    /// let r = Reader::open("demo.bfrg", None, None)?;
+    /// let table = r.table()?;
+    /// for i in 0..table.count {
+    ///     let rec = table.entry(i)?;
+    ///     let key = std::str::from_utf8(table.key_of(&rec)?).unwrap();
+    ///     println!("{key}: {} bytes", rec.stored_size);
+    /// }
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn table(&self) -> BResult<TableView<'_>> {
         let bytes = self.backing.as_slice();
         let start = self.head.table_offset as usize;
@@ -119,10 +148,34 @@ impl Reader {
         Ok(TableView::parse(&bytes[start..end], self.head.widths)?)
     }
 
+    /// Reads and decodes the entry stored under `key` using the archive's default `cipher_key`.
+    ///
+    /// Returns `Ok(None)` if the key does not exist.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Reader;
+    ///
+    /// let r = Reader::open("demo.bfrg", None, None)?;
+    /// let score: Option<u32> = r.get("score")?;
+    /// println!("{score:?}");
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn get<T: Decode>(&self, key: &str) -> BResult<Option<T>> {
         self.get_inner(key, self.cipher_key.as_ref())
     }
 
+    /// Reads and decodes an entry encrypted with a per-entry `custom_key`.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Reader;
+    ///
+    /// let personal_key = [42u8; 32];
+    /// let r = Reader::open("demo.bfrg", None, None)?;
+    /// let secret: Option<String> = r.get_with_key("token", &personal_key)?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn get_with_key<T: Decode>(&self, key: &str, custom_key: &[u8; 32]) -> BResult<Option<T>> {
         self.get_inner(key, Some(custom_key))
     }
@@ -150,6 +203,19 @@ impl Reader {
         Ok(Some(T::decode(&mut cursor)?))
     }
 
+    /// Returns an iterator over the decoded chunks of a streamed entry.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Reader;
+    ///
+    /// let r = Reader::open("stream.bfrg", None, None)?;
+    /// for chunk in r.stream_chunks("clip.bin", None)? {
+    ///     let data = chunk?;
+    ///     println!("chunk len: {}", data.len());
+    /// }
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn stream_chunks(
         &self,
         key: &str,
@@ -184,6 +250,9 @@ impl Reader {
         })
     }
 
+    /// Extracts an entry (regular or streamed) directly to `output_path`.
+    ///
+    /// Returns `Ok(false)` if the key was not found.
     pub fn get_file(
         &self,
         key: &str,
@@ -230,6 +299,9 @@ impl Reader {
         Ok(true)
     }
 
+    /// Extracts all entries matching `prefix/` into `output_dir`.
+    ///
+    /// Returns the number of extracted files.
     pub fn extract_dir(
         &self,
         prefix: &str,
@@ -265,6 +337,19 @@ impl Reader {
         Ok(count)
     }
 
+    /// Verifies the stored SHA-256 hash of `key`.
+    ///
+    /// Returns `Ok(true)` if valid, `Ok(false)` if the entry has no hash or is missing,
+    /// and [`Error::HashMismatch`] if the data is corrupted.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Reader;
+    ///
+    /// let r = Reader::open("demo.bfrg", None, None)?;
+    /// assert!(r.verify("greeting", None)?);
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn verify(&self, key: &str, custom_key: Option<&[u8; 32]>) -> BResult<bool> {
         let table = self.table()?;
         let Some(rec) = table.find(key.as_bytes())? else {

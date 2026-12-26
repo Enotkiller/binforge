@@ -12,28 +12,94 @@ __all__ = [
 
 @typing.final
 class Archive:
-    def __new__(cls, path: builtins.str, tag: typing.Optional[typing.Sequence[builtins.int]] = None, key: typing.Optional[typing.Sequence[builtins.int]] = None) -> Archive: ...
-    def set_bytes(self, key: builtins.str, data: typing.Sequence[builtins.int], compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, capacity: typing.Optional[builtins.int] = None) -> None: ...
-    def set_many(self, items: typing.Mapping[builtins.str, typing.Sequence[builtins.int]], options: typing.Optional[typing.Mapping[builtins.str, EntryOptions]] = None, default_options: typing.Optional[EntryOptions] = None) -> None: ...
-    def set_stream_bytes(self, key: builtins.str, data: typing.Sequence[builtins.int], chunk_size: builtins.int = 65536, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False) -> None: ...
-    def set_file(self, key: builtins.str, file_path: builtins.str, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, stream_chunk: typing.Optional[builtins.int] = None) -> None: ...
-    def set_dir(self, prefix: builtins.str, dir_path: builtins.str, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, stream_chunk: typing.Optional[builtins.int] = None) -> builtins.int: ...
-    def set_dir_with_options(self, prefix: builtins.str, dir_path: builtins.str, file_options: typing.Optional[typing.Mapping[builtins.str, EntryOptions]] = None, default_options: typing.Optional[EntryOptions] = None, stream_chunk: typing.Optional[builtins.int] = None) -> builtins.int: ...
-    def remove(self, key: builtins.str) -> builtins.bool: ...
-    def commit(self) -> None: ...
-    def compact(self, via_temp: builtins.bool = False) -> None: ...
-    def seal(self, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False) -> None: ...
-    def close(self) -> None: ...
+    r"""
+    Writer and mutator for `.bfrg` archives.
+    
+    Supports context-manager usage (`with Archive(...) as a:`), in-place
+    updates via `capacity`, directory packing, streaming, and global sealing.
+    
+    # Example
+    ```python
+    with Archive("demo.bfrg", tag=b"DEMO") as a:
+        a.set_bytes("greeting", b"hello!", compress=3, hash=True)
+    ```
+    """
+    def __new__(cls, path: builtins.str, tag: typing.Optional[typing.Sequence[builtins.int]] = None, key: typing.Optional[typing.Sequence[builtins.int]] = None) -> Archive:
+        r"""
+        Create a new `.bfrg` archive file (truncates if it already exists).
+        """
+    def set_bytes(self, key: builtins.str, data: typing.Sequence[builtins.int], compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, capacity: typing.Optional[builtins.int] = None) -> None:
+        r"""
+        Store raw bytes under ``key``.
+        
+        Args:
+            key: Entry key name.
+            data: Raw payload bytes.
+            compress: Optional Zstd compression level (1-22).
+            encrypt: Encrypt entry with archive's ``key``.
+            hash: Store SHA-256 hash of the original payload.
+            capacity: Pre-allocated slot size in bytes for in-place updates.
+        """
+    def set_many(self, items: typing.Mapping[builtins.str, typing.Sequence[builtins.int]], options: typing.Optional[typing.Mapping[builtins.str, EntryOptions]] = None, default_options: typing.Optional[EntryOptions] = None) -> None:
+        r"""
+        Write multiple key-value pairs in one call with optional per-key options.
+        """
+    def set_stream_bytes(self, key: builtins.str, data: typing.Sequence[builtins.int], chunk_size: builtins.int = 65536, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False) -> None:
+        r"""
+        Split raw bytes into fixed-size chunks and store as a streamable entry.
+        """
+    def set_file(self, key: builtins.str, file_path: builtins.str, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, stream_chunk: typing.Optional[builtins.int] = None) -> None:
+        r"""
+        Read a file from disk and store it under ``key``.
+        """
+    def set_dir(self, prefix: builtins.str, dir_path: builtins.str, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, stream_chunk: typing.Optional[builtins.int] = None) -> builtins.int:
+        r"""
+        Recursively pack all files from ``dir_path`` under ``prefix/``.
+        
+        Returns the number of files written.
+        """
+    def set_dir_with_options(self, prefix: builtins.str, dir_path: builtins.str, file_options: typing.Optional[typing.Mapping[builtins.str, EntryOptions]] = None, default_options: typing.Optional[EntryOptions] = None, stream_chunk: typing.Optional[builtins.int] = None) -> builtins.int:
+        r"""
+        Recursively pack a directory with optional per-file ``EntryOptions``.
+        
+        Returns the number of files written.
+        """
+    def remove(self, key: builtins.str) -> builtins.bool:
+        r"""
+        Mark an entry for removal. Call ``compact()`` to reclaim disk space.
+        """
+    def commit(self) -> None:
+        r"""
+        Flush all pending writes and update the archive header and table.
+        """
+    def compact(self, via_temp: builtins.bool = False) -> None:
+        r"""
+        Reclaim unused space after removing or shrinking entries.
+        """
+    def seal(self, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False) -> None:
+        r"""
+        Compress and/or encrypt the entire archive body and close it.
+        """
+    def close(self) -> None:
+        r"""
+        Commit pending changes and close the archive.
+        """
     def __enter__(self) -> Archive: ...
     def __exit__(self, _exc_type: typing.Optional[typing.Any] = None, _exc_value: typing.Optional[typing.Any] = None, _traceback: typing.Optional[typing.Any] = None) -> builtins.bool: ...
 
 @typing.final
 class ChunkIter:
+    r"""
+    Iterator over decoded chunks of a streamed archive entry.
+    """
     def __iter__(self) -> ChunkIter: ...
     def __next__(self) -> bytes: ...
 
 @typing.final
 class EntryOptions:
+    r"""
+    Per-entry storage options for compression, encryption, hashing, and capacity.
+    """
     @property
     def compress(self) -> typing.Optional[builtins.int]: ...
     @compress.setter
@@ -54,17 +120,54 @@ class EntryOptions:
     def custom_key(self) -> typing.Optional[builtins.list[builtins.int]]: ...
     @custom_key.setter
     def custom_key(self, value: typing.Optional[typing.Sequence[builtins.int]]) -> None: ...
-    def __new__(cls, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, capacity: typing.Optional[builtins.int] = None, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> EntryOptions: ...
+    def __new__(cls, compress: typing.Optional[builtins.int] = None, encrypt: builtins.bool = False, hash: builtins.bool = False, capacity: typing.Optional[builtins.int] = None, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> EntryOptions:
+        r"""
+        Create a new ``EntryOptions`` instance.
+        """
 
 @typing.final
 class Reader:
-    def __new__(cls, path: builtins.str, key: typing.Optional[typing.Sequence[builtins.int]] = None, tag: typing.Optional[typing.Sequence[builtins.int]] = None) -> Reader: ...
-    def keys(self) -> builtins.list[builtins.str]: ...
-    def contains(self, key: builtins.str) -> builtins.bool: ...
+    r"""
+    Memory-mapped reader for `.bfrg` archives.
+    
+    # Example
+    ```python
+    r = Reader("demo.bfrg", tag=b"DEMO")
+    print(r.keys())
+    data = r.get_bytes("greeting")
+    ```
+    """
+    def __new__(cls, path: builtins.str, key: typing.Optional[typing.Sequence[builtins.int]] = None, tag: typing.Optional[typing.Sequence[builtins.int]] = None) -> Reader:
+        r"""
+        Open a `.bfrg` archive for reading.
+        """
+    def keys(self) -> builtins.list[builtins.str]:
+        r"""
+        Return a list of all entry keys in the archive.
+        """
+    def contains(self, key: builtins.str) -> builtins.bool:
+        r"""
+        Return ``True`` if ``key`` exists in the archive.
+        """
     def __len__(self) -> builtins.int: ...
-    def get_bytes(self, key: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> typing.Optional[bytes]: ...
-    def stream_chunks(self, key: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> ChunkIter: ...
-    def get_file(self, key: builtins.str, output_path: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> builtins.bool: ...
-    def extract_dir(self, prefix: builtins.str, output_dir: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> builtins.int: ...
-    def verify(self, key: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> builtins.bool: ...
+    def get_bytes(self, key: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> typing.Optional[bytes]:
+        r"""
+        Read and decode an entry as raw ``bytes``, or ``None`` if not found.
+        """
+    def stream_chunks(self, key: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> ChunkIter:
+        r"""
+        Return an iterator over the decoded chunks of a streamed entry.
+        """
+    def get_file(self, key: builtins.str, output_path: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> builtins.bool:
+        r"""
+        Extract an entry directly to ``output_path``. Returns ``False`` if missing.
+        """
+    def extract_dir(self, prefix: builtins.str, output_dir: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> builtins.int:
+        r"""
+        Extract all entries under ``prefix/`` into ``output_dir``.
+        """
+    def verify(self, key: builtins.str, custom_key: typing.Optional[typing.Sequence[builtins.int]] = None) -> builtins.bool:
+        r"""
+        Verify the stored SHA-256 hash of ``key``.
+        """
 

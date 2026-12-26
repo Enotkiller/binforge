@@ -23,6 +23,7 @@ pub struct Pending {
     pub data_dirty: bool,
 }
 
+#[doc = include_str!("../docs/writer.md")]
 pub struct Writer {
     path: PathBuf,
     file: File,
@@ -34,6 +35,20 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// Creates a new `.bfrg` archive file (truncating it if it already exists).
+    ///
+    /// - `custom_magic`: optional 4-byte application tag stored in the header.
+    /// - `cipher_key`: optional 32-byte AES-256-GCM key for encrypted entries or [`Writer::seal`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Writer;
+    ///
+    /// let key = [7u8; 32];
+    /// let mut w = Writer::create("data.bfrg", Some(*b"DEMO"), Some(key))?;
+    /// w.close()?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn create(
         path: impl AsRef<Path>,
         custom_magic: Option<[u8; 4]>,
@@ -83,10 +98,38 @@ impl Writer {
         Ok(writer)
     }
 
+    /// Encodes and stores a value under `key` using default [`EntryOptions`].
+    ///
+    /// Changes are flushed to disk on [`Writer::commit`] or [`Writer::close`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Writer;
+    ///
+    /// let mut w = Writer::create("data.bfrg", None, None)?;
+    /// w.set("score", &100u32)?;
+    /// w.close()?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn set<T: Encode>(&mut self, key: impl Into<String>, value: &T) -> BResult<()> {
         self.set_with(key, value, EntryOptions::new())
     }
 
+    /// Encodes and stores a value under `key` with custom [`EntryOptions`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::{EntryOptions, Writer};
+    ///
+    /// let mut w = Writer::create("data.bfrg", None, None)?;
+    /// w.set_with(
+    ///     "greeting",
+    ///     &"hello".to_string(),
+    ///     EntryOptions::new().compress(3).hash().capacity(64),
+    /// )?;
+    /// w.close()?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn set_with<T: Encode>(
         &mut self,
         key: impl Into<String>,
@@ -138,6 +181,20 @@ impl Writer {
         Ok(())
     }
 
+    /// Stores a map of key-value pairs with optional per-key [`EntryOptions`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::collections::HashMap;
+    /// use binforge::{EntryOptions, Writer};
+    ///
+    /// let mut w = Writer::create("data.bfrg", None, None)?;
+    /// let items = HashMap::from([("k1".into(), "v1".to_string()), ("k2".into(), "v2".to_string())]);
+    /// let opts = HashMap::from([("k1".into(), EntryOptions::new().capacity(64).hash())]);
+    /// w.set_many(items, &opts, &EntryOptions::new())?;
+    /// w.close()?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn set_many<T: Encode>(
         &mut self,
         items: HashMap<String, T>,
@@ -151,6 +208,20 @@ impl Writer {
         Ok(())
     }
 
+    /// Splits raw bytes into chunks of `chunk_size` and stores them as a streamable entry.
+    ///
+    /// Chunks can be read sequentially or by index via [`Reader::stream_chunks`](crate::Reader::stream_chunks).
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::{EntryOptions, Writer};
+    ///
+    /// let mut w = Writer::create("stream.bfrg", None, None)?;
+    /// let payload = vec![0u8; 4096];
+    /// w.set_stream_bytes("clip.bin", &payload, 1024, EntryOptions::new().compress(3))?;
+    /// w.close()?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn set_stream_bytes(
         &mut self,
         key: impl Into<String>,
@@ -192,6 +263,19 @@ impl Writer {
         Ok(())
     }
 
+    /// Reads a file from disk and writes it into the archive under `key`.
+    ///
+    /// If `chunk_size` is `Some(size)`, the file is stored as a chunked stream.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::{EntryOptions, Writer};
+    ///
+    /// let mut w = Writer::create("data.bfrg", None, None)?;
+    /// w.set_file("readme.txt", "./README.md", EntryOptions::new().compress(3), None)?;
+    /// w.close()?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn set_file(
         &mut self,
         key: impl Into<String>,
@@ -207,6 +291,20 @@ impl Writer {
         }
     }
 
+    /// Recursively packs all files from `dir_path` under `prefix/` using uniform options.
+    ///
+    /// Returns the number of files written.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::{EntryOptions, Writer};
+    ///
+    /// let mut w = Writer::create("assets.bfrg", None, None)?;
+    /// let count = w.set_dir("assets", "./assets", EntryOptions::new().compress(3), None)?;
+    /// println!("Packed {count} files");
+    /// w.close()?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn set_dir(
         &mut self,
         prefix: &str,
@@ -218,6 +316,10 @@ impl Writer {
         self.set_dir_with_options(prefix, dir_path, &empty, &opts, chunk_size)
     }
 
+    /// Recursively packs all files from `dir_path` with optional per-file [`EntryOptions`].
+    ///
+    /// Keys in `file_options` match either the relative path or the file name.
+    /// Returns the number of files written.
     pub fn set_dir_with_options(
         &mut self,
         prefix: &str,
@@ -284,6 +386,9 @@ impl Writer {
         Ok(count)
     }
 
+    /// Marks an entry for removal. Returns `true` if the key existed.
+    ///
+    /// Call [`Writer::compact`] to reclaim disk space occupied by removed entries.
     pub fn remove(&mut self, key: &str) -> bool {
         let removed = self.records.remove(key).is_some();
         if removed {
@@ -292,6 +397,9 @@ impl Writer {
         removed
     }
 
+    /// Flushes all dirty entries and rewrites the header and record table.
+    ///
+    /// Entries with pre-allocated `capacity` are overwritten in place when the new data fits.
     pub fn commit(&mut self) -> BResult<()> {
         if !self.dirty {
             return Ok(());
@@ -340,6 +448,20 @@ impl Writer {
         Ok(())
     }
 
+    /// Compresses and/or encrypts the entire archive body and table as a single block, then closes it.
+    ///
+    /// Globally sealed archives are smaller, but do not support in-place updates.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use binforge::Writer;
+    ///
+    /// let key = [7u8; 32];
+    /// let mut w = Writer::create("sealed.bfrg", Some(*b"SEAL"), Some(key))?;
+    /// w.set("log", &"repeating line; ".repeat(100))?;
+    /// w.seal(Some(3), true)?;
+    /// # Ok::<(), binforge::Error>(())
+    /// ```
     pub fn seal(mut self, compress_level: Option<i32>, encrypt: bool) -> BResult<()> {
         let mut flags =
             self.head.flags & !(head_flags::GLOBAL_COMPRESS | head_flags::GLOBAL_ENCRYPT);
@@ -403,10 +525,12 @@ impl Writer {
         Ok(())
     }
 
+    /// Reclaims unused space in place after removing or shrinking entries.
     pub fn compact(&mut self) -> BResult<()> {
         self.compact_with(false)
     }
 
+    /// Compacts the archive either in place (`via_temp = false`) or atomically via a `.tmp` file (`via_temp = true`).
     pub fn compact_with(&mut self, via_temp: bool) -> BResult<()> {
         if via_temp {
             self.compact_via_temp()
@@ -573,6 +697,7 @@ impl Writer {
         Ok(())
     }
 
+    /// Commits any pending changes, calls `sync_all`, and consumes the writer.
     pub fn close(mut self) -> BResult<()> {
         self.commit()?;
         self.file.sync_all()?;

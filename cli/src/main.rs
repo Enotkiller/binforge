@@ -1,239 +1,211 @@
-use std::path::PathBuf;
+mod cli;
+mod convert;
+mod metadata;
 
-use binforge::{BResult, EntryOptions, Reader, Writer};
-use binforge_format::{Bytes, head_flags, rec_flags};
-use clap::{Parser, Subcommand};
+use std::error::Error;
+use std::fs;
+use std::path::Path;
 
-#[derive(Parser)]
-#[command(name = "binforge", version, about = "BinForge v2 archive CLI")]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
+use binforge::{EntryOptions, Reader, Writer};
+use clap::Parser;
+
+use crate::cli::{Cli, Commands};
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    if !s.len().is_multiple_of(2) {
+        return Err("Hex string must have even length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        let byte = u8::from_str_radix(&s[i..i + 2], 16)?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
-#[derive(Subcommand)]
-enum Commands {
-    Info {
-        file: PathBuf,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-    },
-    List {
-        file: PathBuf,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-    },
-    Pack {
-        output: PathBuf,
-        inputs: Vec<PathBuf>,
-        #[arg(short, long)]
-        compress: Option<i32>,
-        #[arg(long)]
-        global_seal: bool,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-        #[arg(long)]
-        stream: Option<u32>,
-    },
-    Extract {
-        file: PathBuf,
-        entry: String,
-        output: PathBuf,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-    },
-    Verify {
-        file: PathBuf,
-        entry: String,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-    },
-}
-
-fn parse_tag(tag: Option<String>) -> Option<[u8; 4]> {
-    tag.and_then(|s| s.as_bytes().try_into().ok())
-}
-
-fn parse_key(hex: Option<String>) -> Option<[u8; 32]> {
-    let s = hex?;
-    let bytes = s.trim();
-    if bytes.len() != 64 {
-        eprintln!("Warning: --key must be 64 hex chars (32 bytes), ignoring");
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&bytes[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
-fn format_flags(flags: u8) -> String {
-    let mut parts = Vec::new();
-    if flags & rec_flags::COMPRESSED != 0 {
-        parts.push("ZSTD");
-    }
-    if flags & rec_flags::ENCRYPTED != 0 {
-        parts.push("ENC");
-    }
-    if flags & rec_flags::HASHED != 0 {
-        parts.push("HASH");
-    }
-    if flags & rec_flags::STREAM != 0 {
-        parts.push("STREAM");
-    }
-    if parts.is_empty() {
-        "-".to_string()
-    } else {
-        parts.join("|")
-    }
-}
-
-fn main() -> BResult<()> {
-    let cli = Cli::parse();
-
-    match cli.command {
-        Commands::Info { file, key, tag } => {
-            let r = Reader::open(&file, parse_key(key), parse_tag(tag))?;
-            let table = r.table()?;
-            let disk_size = std::fs::metadata(&file)?.len();
-
-            println!("File        : {}", file.display());
-            println!("Disk size   : {} bytes", disk_size);
-            println!("Records     : {}", table.count);
-            println!("Table off   : {}", r.head.table_offset);
-            println!("Table size  : {} bytes", r.head.table_size);
-            println!(
-                "Custom tag  : {:?}",
-                r.head
-                    .custom_magic
-                    .map(|m| String::from_utf8_lossy(&m).into_owned())
-            );
-            println!(
-                "Global cmp  : {}",
-                r.head.flags & head_flags::GLOBAL_COMPRESS != 0
-            );
-            println!(
-                "Global enc  : {}",
-                r.head.flags & head_flags::GLOBAL_ENCRYPT != 0
-            );
+fn parse_key(hex_opt: Option<&str>) -> Result<Option<[u8; 32]>, Box<dyn Error>> {
+    match hex_opt {
+        Some(h) => {
+            let bytes = decode_hex(h)?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "Key must be exactly 32 bytes (64 hex chars)")?;
+            Ok(Some(arr))
         }
-        Commands::List { file, key, tag } => {
-            let r = Reader::open(&file, parse_key(key), parse_tag(tag))?;
-            let table = r.table()?;
-            println!("{:<40} {:>10} {:>6}  FLAGS", "KEY", "SIZE", "TYPE");
-            println!("{}", "-".repeat(72));
-            for i in 0..table.count {
-                let e = table.entry(i)?;
-                let k = std::str::from_utf8(table.key_of(&e)?).unwrap_or("<invalid>");
-                println!(
-                    "{:<40} {:>10} {:>6}  {}",
-                    k,
-                    e.stored_size,
-                    e.val_type,
-                    format_flags(e.flags)
-                );
-            }
+        None => Ok(None),
+    }
+}
+
+fn parse_tag(tag_opt: Option<&str>) -> Result<Option<[u8; 4]>, Box<dyn Error>> {
+    match tag_opt {
+        Some(t) => {
+            let arr: [u8; 4] = t
+                .as_bytes()
+                .try_into()
+                .map_err(|_| "Tag must be exactly 4 bytes")?;
+            Ok(Some(arr))
         }
+        None => Ok(None),
+    }
+}
+
+fn pack_path(
+    writer: &mut Writer,
+    prefix: &str,
+    path: &Path,
+    opts: &EntryOptions,
+) -> Result<usize, Box<dyn Error>> {
+    let mut count = 0;
+    if path.is_file() {
+        let raw = fs::read(path)?;
+        writer.set_with(prefix, &raw, opts.clone())?;
+        count += 1;
+    } else if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let child = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let key = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            count += pack_path(writer, &key, &child, opts)?;
+        }
+    }
+    Ok(count)
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = Cli::parse();
+
+    match args.command {
         Commands::Pack {
-            output,
+            out,
             inputs,
             compress,
             global_seal,
             key,
             tag,
-            stream,
         } => {
-            let cipher_key = parse_key(key);
-            let mut w = Writer::create(&output, parse_tag(tag), cipher_key)?;
+            let key_bytes = parse_key(key.as_deref())?;
+            let tag_bytes = parse_tag(tag.as_deref())?;
+            let mut writer = Writer::create(&out, tag_bytes, key_bytes)?;
 
             let mut opts = EntryOptions::new();
-            if let Some(level) = compress
-                && !global_seal
-            {
+            if !global_seal && let Some(level) = compress {
                 opts = opts.compress(level);
             }
-            if cipher_key.is_some() && !global_seal {
-                opts = opts.encrypt();
-            }
 
-            let mut total = 0usize;
-            for path in inputs {
-                if path.is_dir() {
-                    let prefix = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    total += w.set_dir(&prefix, &path, opts.clone(), stream)?;
-                } else if path.is_file() {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "file".to_string());
-                    w.set_file(name, &path, opts.clone(), stream)?;
-                    total += 1;
-                }
+            let mut total = 0;
+            for input in &inputs {
+                let prefix = input
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("entry");
+                total += pack_path(&mut writer, prefix, input, &opts)?;
             }
 
             if global_seal {
-                w.seal(compress, cipher_key.is_some())?;
+                writer.seal(compress, key_bytes.is_some())?;
             } else {
-                w.close()?;
+                writer.close()?;
             }
 
-            let disk_size = std::fs::metadata(&output)?.len();
-            println!(
-                "Packed {total} entries into {} ({disk_size} bytes)",
-                output.display()
-            );
+            println!("Packed {total} file(s) into {}", out.display());
         }
+
+        Commands::Info { file, key, tag } => {
+            let reader = Reader::open(
+                &file,
+                parse_key(key.as_deref())?,
+                parse_tag(tag.as_deref())?,
+            )?;
+            let table = reader.table()?;
+            let size = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+            println!("File: {}", file.display());
+            println!("Size: {size} bytes");
+            println!("Entries: {}", table.count);
+        }
+
+        Commands::List { file, key, tag } => {
+            let reader = Reader::open(
+                &file,
+                parse_key(key.as_deref())?,
+                parse_tag(tag.as_deref())?,
+            )?;
+            let table = reader.table()?;
+            for i in 0..table.count {
+                let rec = table.entry(i)?;
+                let k = std::str::from_utf8(table.key_of(&rec)?)?;
+                println!("{k}\t{} bytes", rec.stored_size);
+            }
+        }
+
         Commands::Extract {
             file,
             entry,
-            output,
+            out,
             key,
             tag,
         } => {
-            let r = Reader::open(&file, parse_key(key), parse_tag(tag))?;
-            match r.get::<Bytes>(&entry)? {
-                Some(bytes) => {
-                    std::fs::write(&output, &bytes.0)?;
-                    println!(
-                        "Extracted '{}' ({} bytes) -> {}",
-                        entry,
-                        bytes.0.len(),
-                        output.display()
-                    );
-                }
-                None => {
-                    eprintln!("Entry '{entry}' not found");
-                    std::process::exit(1);
-                }
+            let reader = Reader::open(
+                &file,
+                parse_key(key.as_deref())?,
+                parse_tag(tag.as_deref())?,
+            )?;
+            let raw = reader
+                .get::<Vec<u8>>(&entry)?
+                .ok_or_else(|| format!("Entry not found: {entry}"))?;
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
             }
+            fs::write(&out, raw)?;
+            println!("Extracted '{entry}' -> {}", out.display());
         }
+
         Commands::Verify {
             file,
             entry,
             key,
             tag,
         } => {
-            let r = Reader::open(&file, parse_key(key), parse_tag(tag))?;
-            let ok = r.verify(&entry, None)?;
+            let reader = Reader::open(
+                &file,
+                parse_key(key.as_deref())?,
+                parse_tag(tag.as_deref())?,
+            )?;
+            let ok = reader.verify(&entry, None)?;
             if ok {
-                println!("OK: '{entry}' hash verified");
+                println!("OK: {entry}");
             } else {
-                println!("No hash stored for '{entry}'");
+                return Err(format!("Verification failed: {entry}").into());
             }
+        }
+
+        Commands::Export {
+            file,
+            out,
+            key,
+            tag,
+        } => {
+            convert::export_archive(
+                &file,
+                &out,
+                parse_key(key.as_deref())?,
+                parse_tag(tag.as_deref())?,
+            )?;
+        }
+
+        Commands::Import {
+            input,
+            out,
+            extra,
+            key,
+        } => {
+            convert::import_archive(&input, &out, extra.as_deref(), parse_key(key.as_deref())?)?;
         }
     }
 
